@@ -79,4 +79,6 @@ vergen = { workspace = true, features = ["build", "rustc"] }
 workspace = true
 
 [dev-dependencies]
+agave-geyser-plugin-interface = { workspace = true }
+richat-plugin-agave = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

@@ -121,10 +121,8 @@ fn backlog_pending_bytes_follow_push_dequeue_and_terminal_drain() {
         23.0
     );
     client.push_error(Status::data_loss("lagged"));
-    assert_eq!(
-        sample(&render(&server), "grpc_subscribe_pending_bytes", 1),
-        0.0
-    );
+    assert_eq!(client.messages_len.load(Ordering::Relaxed), 0);
+    assert!(!render(&server).contains("subscription_id=\"1\""));
 }
 
 #[test]

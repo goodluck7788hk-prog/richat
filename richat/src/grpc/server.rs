@@ -375,12 +375,12 @@ impl GrpcServer {
                     }
                     Ok(None) => break,
                     Err(RecvError::Lagged) => {
-                        client.push_error(Status::data_loss("lagged"));
+                        client.push_error_locked(&mut state, Status::data_loss("lagged"));
                         errored = true;
                         break;
                     }
                     Err(RecvError::Closed) => {
-                        client.push_error(Status::data_loss("closed"));
+                        client.push_error_locked(&mut state, Status::data_loss("closed"));
                         errored = true;
                         break;
                     }
@@ -499,8 +499,7 @@ impl GrpcServer {
                         }
                         _ = pings.tick() => {
                             let data = SubscribeClientState::create_ping();
-                            client.push_message(GrpcSubscribeMessage::Ping, data);
-                            client.wake();
+                            client.push_control_message(GrpcSubscribeMessage::Ping, data);
                         }
                     }
                 }
@@ -527,8 +526,7 @@ impl GrpcServer {
                         Ok(Some(message)) => {
                             if let Some(id) = get_ping(&message) {
                                 let data = SubscribeClientState::create_pong(id);
-                                client.push_message(GrpcSubscribeMessage::Pong, data);
-                                client.wake();
+                                client.push_control_message(GrpcSubscribeMessage::Pong, data);
                                 continue;
                             }
 
@@ -881,6 +879,13 @@ impl SubscribeClient {
     }
 
     pub fn push_error(&self, error: Status) {
+        let mut state = self.state_lock();
+        self.push_error_locked(&mut state, error);
+    }
+
+    fn push_error_locked(&self, state: &mut SubscribeClientStateGuard<'_>, error: Status) {
+        state.finished = true;
+        self.finished.cancel();
         while let Some(item) = self.messages.pop() {
             if let Ok((_, data)) = item {
                 self.messages_len.fetch_sub(data.len(), Ordering::Relaxed);
@@ -888,6 +893,29 @@ impl SubscribeClient {
         }
         self.messages.push(Err(error));
         self.waker.wake();
+    }
+
+    fn push_control_message(&self, message: GrpcSubscribeMessage, data: Vec<u8>) {
+        let state = self.state_lock();
+        if state.finished {
+            return;
+        }
+        let limit = if matches!(state.head, IndexLocation::Storage(_)) {
+            self.messages_replay_len_max
+        } else {
+            self.messages_len_max
+        };
+        if self
+            .messages_len
+            .load(Ordering::Relaxed)
+            .saturating_add(data.len())
+            > limit
+        {
+            return;
+        }
+        self.push_message(message, data);
+        drop(state);
+        self.wake();
     }
 
     /// Wake the stream's poll_next after pushing messages.
@@ -1158,3 +1186,6 @@ mod stability_tests;
 
 #[cfg(test)]
 mod backlog_tests;
+
+#[cfg(test)]
+mod isolation_tests;

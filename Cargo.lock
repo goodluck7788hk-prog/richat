@@ -3583,6 +3583,7 @@ name = "richat"
 version = "11.0.0"
 dependencies = [
  "affinity-linux",
+ "agave-geyser-plugin-interface",
  "agave-reserved-account-keys",
  "anyhow",
  "arrayvec",
@@ -3609,6 +3610,7 @@ dependencies = [
  "richat-client",
  "richat-filter",
  "richat-metrics",
+ "richat-plugin-agave",
  "richat-proto",
  "richat-shared",
  "rocksdb",

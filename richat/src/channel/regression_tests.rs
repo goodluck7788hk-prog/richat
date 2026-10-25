@@ -151,6 +151,7 @@ fn publication_between_empty_check_and_wait_registration_is_not_lost() {
         enable_notifications_transactions: true,
         enable_notifications_entries: true,
         before_wait: Some((Arc::clone(&ready), Arc::clone(&published))),
+        before_encode: None,
     };
     let producer = std::thread::spawn(move || {
         ready.wait();

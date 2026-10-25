@@ -609,6 +609,8 @@ impl Subscribe for Messages {
             enable_notifications_entries: !filter.disable_entries,
             #[cfg(test)]
             before_wait: None,
+            #[cfg(test)]
+            before_encode: None,
         }
         .boxed())
     }
@@ -1169,6 +1171,8 @@ pub struct ReceiverAsync {
     enable_notifications_entries: bool,
     #[cfg(test)]
     before_wait: Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>,
+    #[cfg(test)]
+    before_encode: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
 }
 
 impl ReceiverAsync {
@@ -1177,13 +1181,13 @@ impl ReceiverAsync {
             let tail = self.shared.tail.load(Ordering::Relaxed);
             while self.head <= tail {
                 let idx = self.shared.get_idx(self.head);
-                let item = self.shared.buffer_idx(idx);
-                if item.pos != self.head {
+                let item_guard = self.shared.buffer_idx(idx);
+                if item_guard.pos != self.head {
                     return Err(RecvError::Lagged);
                 }
                 self.head = self.head.wrapping_add(1);
 
-                let item = item.data.as_ref().ok_or(RecvError::Lagged)?;
+                let item = item_guard.data.as_ref().ok_or(RecvError::Lagged)?;
                 match item {
                     ParsedMessage::Account(_) if !self.enable_notifications_accounts => continue,
                     ParsedMessage::Transaction(_) if !self.enable_notifications_transactions => {
@@ -1198,9 +1202,20 @@ impl ReceiverAsync {
                     _ => {}
                 }
 
+                let message = item.clone();
+                drop(item_guard);
+
+                #[cfg(test)]
+                if let Some((entered, resume)) = self.before_encode.take() {
+                    entered.send(()).unwrap();
+                    resume
+                        .recv_timeout(Duration::from_secs(30))
+                        .expect("test encoder pause must be explicitly released");
+                }
+
                 let data = FilteredUpdate {
                     filters: SmallVec::new_const(),
-                    filtered_update: MessageRef::from(item).into(),
+                    filtered_update: MessageRef::from(&message).into(),
                 }
                 .encode_to_vec();
                 return Ok(Some(Arc::new(data)));
@@ -1793,6 +1808,9 @@ mod tests {
 
 #[cfg(test)]
 mod regression_tests;
+
+#[cfg(test)]
+mod isolation_tests;
 
 #[cfg(test)]
 mod bank_tests;
