@@ -2,6 +2,7 @@ pub use self::{
     account::Account, block_meta::BlockMeta, entry::Entry, slot::Slot, transaction::Transaction,
 };
 use {
+    agave_geyser_plugin_interface::transaction_status_meta::Reward,
     prost::{
         DecodeError, Message,
         bytes::{Buf, BufMut},
@@ -9,8 +10,8 @@ use {
             self, DecodeContext, WireType, encode_key, encode_varint, encoded_len_varint, key_len,
         },
     },
-    solana_transaction_status::{Reward, RewardType},
-    std::{marker::PhantomData, ops::Deref},
+    solana_transaction_status::RewardType,
+    std::ops::Deref,
 };
 
 mod account;
@@ -47,10 +48,10 @@ const fn u8_to_static_str(num: u8) -> &'static str {
 
 #[repr(transparent)]
 #[derive(Debug)]
-struct RewardWrapper<'a>(Reward, PhantomData<&'a ()>);
+struct RewardWrapper<'a>(Reward<'a>);
 
-impl RewardWrapper<'_> {
-    const fn new(rewards: &[Reward]) -> &[Self] {
+impl<'a> RewardWrapper<'a> {
+    const fn new<'b>(rewards: &'b [Reward<'a>]) -> &'b [Self] {
         // SAFETY: the compiler guarantees that
         // `align_of::<RewardWrapper>() == align_of::<Reward>()`,
         // `size_of::<RewardWrapper>() == size_of::<Reward>()`,
@@ -59,8 +60,8 @@ impl RewardWrapper<'_> {
     }
 }
 
-impl Deref for RewardWrapper<'_> {
-    type Target = Reward;
+impl<'a> Deref for RewardWrapper<'a> {
+    type Target = Reward<'a>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -73,7 +74,7 @@ impl Message for RewardWrapper<'_> {
         Self: Sized,
     {
         if !self.pubkey.is_empty() {
-            encoding::string::encode(1, &self.pubkey, buf);
+            bytes_encode(1, self.pubkey.as_bytes(), buf);
         }
         if self.lamports != 0 {
             encoding::int64::encode(2, &self.lamports, buf);
@@ -87,11 +88,24 @@ impl Message for RewardWrapper<'_> {
         if let Some(commission) = self.commission {
             bytes_encode(5, u8_to_static_str(commission).as_ref(), buf);
         }
+        if let Some(mut commission_bps) = self.commission_bps {
+            let mut digits = [0; 5];
+            let mut start = digits.len();
+            loop {
+                start -= 1;
+                digits[start] = b'0' + (commission_bps % 10) as u8;
+                commission_bps /= 10;
+                if commission_bps == 0 {
+                    break;
+                }
+            }
+            bytes_encode(6, &digits[start..], buf);
+        }
     }
 
     fn encoded_len(&self) -> usize {
         (if !self.pubkey.is_empty() {
-            encoding::string::encoded_len(1, &self.pubkey)
+            bytes_encoded_len(1, self.pubkey.as_bytes())
         } else {
             0
         }) + if self.lamports != 0 {
@@ -108,6 +122,9 @@ impl Message for RewardWrapper<'_> {
             0
         } + self.commission.map_or(0, |commission| {
             bytes_encoded_len(5, u8_to_static_str(commission).as_ref())
+        }) + self.commission_bps.map_or(0, |commission_bps| {
+            let digits = commission_bps.checked_ilog10().unwrap_or(0) as usize + 1;
+            key_len(6) + encoded_len_varint(digits as u64) + digits
         })
     }
 
@@ -157,13 +174,14 @@ pub const fn bytes_encoded_len(tag: u32, value: &[u8]) -> usize {
 mod tests {
     use {
         super::{RewardWrapper, reward_type_as_i32},
+        crate::protobuf::convert,
         prost::Message as _,
         richat_proto::{convert_from, convert_to, solana::storage::confirmed_block as proto},
         solana_transaction_status::{Reward, RewardType},
     };
 
     #[test]
-    fn reward_raw_prost_and_from_proto_preserve_all_enum_values() {
+    fn reward_fidelity_preserves_enums_and_commission_bps_in_all_encoders() {
         for (reward_type, schema_type, expected_number) in [
             (None, proto::RewardType::Unspecified, 0),
             (Some(RewardType::Fee), proto::RewardType::Fee, 1),
@@ -179,26 +197,61 @@ mod tests {
         ] {
             assert_eq!(schema_type as i32, expected_number);
             assert_eq!(reward_type_as_i32(reward_type), expected_number);
-            let reward = Reward {
-                pubkey: "11111111111111111111111111111111".to_owned(),
-                lamports: -17,
-                post_balance: 42,
-                reward_type,
-                commission: Some(0),
-                commission_bps: None,
-            };
-            let raw_reward = &RewardWrapper::new(std::slice::from_ref(&reward))[0];
-            let raw_bytes = raw_reward.encode_to_vec();
-            assert_eq!(raw_bytes.len(), raw_reward.encoded_len());
-            let prost_reward = convert_to::create_reward(&reward);
-            assert_eq!(prost_reward.reward_type, expected_number);
-            assert_eq!(raw_bytes, prost_reward.encode_to_vec());
-            let decoded_raw = proto::Reward::decode(raw_bytes.as_slice()).unwrap();
-            assert_eq!(decoded_raw, prost_reward);
-            for encoded in [decoded_raw, prost_reward.clone()] {
-                let decoded = convert_from::create_reward(encoded).unwrap();
-                assert_eq!(decoded.reward_type, reward_type);
-                assert_eq!(convert_to::create_reward(&decoded), prost_reward);
+            for (commission_bps, expected_commission_bps) in [
+                (None, ""),
+                (Some(0), "0"),
+                (Some(9), "9"),
+                (Some(10), "10"),
+                (Some(99), "99"),
+                (Some(100), "100"),
+                (Some(999), "999"),
+                (Some(1000), "1000"),
+                (Some(1200), "1200"),
+                (Some(9999), "9999"),
+                (Some(10000), "10000"),
+                (Some(65535), "65535"),
+            ] {
+                let reward = Reward {
+                    pubkey: "11111111111111111111111111111111".to_owned(),
+                    lamports: -17,
+                    post_balance: 42,
+                    reward_type,
+                    commission: Some(0),
+                    commission_bps,
+                };
+                let mirror_reward =
+                    agave_geyser_plugin_interface::transaction_status_meta::Reward {
+                        pubkey: &reward.pubkey,
+                        lamports: reward.lamports,
+                        post_balance: reward.post_balance,
+                        reward_type: reward.reward_type,
+                        commission: reward.commission,
+                        commission_bps: reward.commission_bps,
+                    };
+                let mirror_rewards = std::slice::from_ref(&mirror_reward);
+                let raw_reward = &RewardWrapper::new(mirror_rewards)[0];
+                let mut raw_bytes = Vec::new();
+                raw_reward.encode_raw(&mut raw_bytes);
+                assert_eq!(raw_bytes.len(), raw_reward.encoded_len());
+                let prost_reward = convert::create_rewards_obj(mirror_rewards, None)
+                    .rewards
+                    .pop()
+                    .unwrap();
+                let owned_reward = convert_to::create_reward(&reward);
+                assert_eq!(prost_reward, owned_reward);
+                assert_eq!(prost_reward.reward_type, expected_number);
+                assert_eq!(prost_reward.commission_bps, expected_commission_bps);
+                assert_eq!(raw_reward.encoded_len(), prost_reward.encoded_len());
+                assert_eq!(raw_bytes, prost_reward.encode_to_vec());
+                let decoded_raw = proto::Reward::decode(raw_bytes.as_slice()).unwrap();
+                assert_eq!(decoded_raw, prost_reward);
+                for encoded in [decoded_raw, prost_reward, owned_reward.clone()] {
+                    let decoded = convert_from::create_reward(encoded).unwrap();
+                    assert_eq!(decoded.reward_type, reward_type);
+                    assert_eq!(decoded.commission, Some(0));
+                    assert_eq!(decoded.commission_bps, commission_bps);
+                    assert_eq!(convert_to::create_reward(&decoded), owned_reward);
+                }
             }
         }
     }

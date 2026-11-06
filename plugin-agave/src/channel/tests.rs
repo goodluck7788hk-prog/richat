@@ -343,3 +343,31 @@ fn entry_filter_also_suppresses_parent_markers() {
     assert_eq!(poll_slot(&mut stream), Poll::Ready(Some(Ok(10))));
     assert_eq!(poll_slot(&mut stream), Poll::Pending);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_pending_publication_preserves_wakeups_without_retention_pressure() {
+    let sender = sender(4, 1_048_576);
+    let mut stream = sender.subscribe(None, None).unwrap();
+    let (request, requests) = std::sync::mpsc::channel();
+    let producer = std::thread::spawn(move || {
+        for number in requests {
+            push_slot(&sender, number);
+        }
+    });
+    let result = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        for number in 1..=50_000 {
+            assert_eq!(poll_slot(&mut stream), Poll::Pending);
+            request.send(number).unwrap();
+            let bytes = stream.next().await.unwrap().unwrap();
+            let update = SubscribeUpdate::decode(bytes.as_slice()).unwrap();
+            let Some(UpdateOneof::Slot(update)) = update.update_oneof else {
+                panic!("expected slot");
+            };
+            assert_eq!(update.slot, number);
+        }
+    })
+    .await;
+    drop(request);
+    producer.join().unwrap();
+    result.expect("publication or wakeup stalled despite at most one outstanding notification");
+}

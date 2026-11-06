@@ -2,8 +2,17 @@
 staged_agave_toolchains:
   '4.3.0': '1.97.1'
   '4.3.2': '1.97.1'
+  '4.4.1': '1.98.1'
+staged_agave_geyser_interfaces:
+  '4.3.0': '4.3.0'
+  '4.3.2': '4.3.2'
+  '4.4.1': '5.0.0'
+staged_agave_commits:
+  '4.4.1': '5bb304027fe1a166b02cb26dc8c161593f416fca'
 staged_quinn_proto_min_version: '0.11.18'
 staged_richat_label_version: >-
   {{ (richat_version_resolved | regex_findall('agave([0-9]+[.][0-9]+(?:[.][0-9]+)?)(?:$|[-+])') | first) | default('') }}
 staged_richat_expected_agave: >-
   {{ staged_richat_label_version ~ ('.0' if staged_richat_label_version.split('.') | length == 2 else '') }}
+staged_richat_expected_interface: >-
+  {{ staged_agave_geyser_interfaces.get(staged_richat_expected_agave, staged_richat_expected_agave) }}

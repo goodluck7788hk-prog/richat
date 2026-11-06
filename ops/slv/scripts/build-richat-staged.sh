@@ -41,7 +41,8 @@ Refuses to build when:
   - Git metadata depends on a linked worktree, symlink or external object store
   - <label> is the release that is live right now (pick a new label)
 
-The official source targets Agave 4.3.2. Pass a matching unused release label;
+Agave 4.4.1 requires interface 5.0.0 / Rust 1.98.1. Select its reviewed source
+with --src and an explicit unused agave4.4.1 release label;
 the default production version pins are intentionally not updated automatically.
 
 Activate with (dry-run first):

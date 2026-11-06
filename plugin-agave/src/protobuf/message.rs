@@ -1,8 +1,8 @@
 use {
-    crate::protobuf::{alpenglow, encoding},
+    crate::protobuf::{alpenglow, convert, encoding},
     agave_geyser_plugin_interface::geyser_plugin_interface::{
-        ReplicaAccountInfoV3, ReplicaBlockFooterInfo, ReplicaBlockInfoV4, ReplicaEntryInfoV2,
-        ReplicaEntryUpdateParentInfo, ReplicaTransactionInfoV3, SlotStatus as GeyserSlotStatus,
+        ReplicaAccountInfoV3, ReplicaBlockFooterInfo, ReplicaBlockInfoV5, ReplicaEntryInfoV2,
+        ReplicaEntryUpdateParentInfo, ReplicaTransactionInfoV4, SlotStatus as GeyserSlotStatus,
     },
     prost::encoding::message,
     prost_types::Timestamp,
@@ -31,7 +31,7 @@ pub enum ProtobufMessage<'a> {
     },
     Transaction {
         slot: Slot,
-        transaction: &'a ReplicaTransactionInfoV3<'a>,
+        transaction: &'a ReplicaTransactionInfoV4<'a>,
         bank_id: BankId,
     },
     Entry {
@@ -39,7 +39,7 @@ pub enum ProtobufMessage<'a> {
         bank_id: BankId,
     },
     BlockMeta {
-        blockinfo: &'a ReplicaBlockInfoV4<'a>,
+        blockinfo: &'a ReplicaBlockInfoV5<'a>,
         bank_id: BankId,
     },
     BlockFooter {
@@ -151,7 +151,7 @@ impl ProtobufMessage<'_> {
                         signature: transaction.signature.as_ref().to_vec(),
                         is_vote: transaction.is_vote,
                         transaction: Some(convert_to::create_transaction(transaction.transaction)),
-                        meta: Some(convert_to::create_transaction_meta(
+                        meta: Some(convert::create_transaction_meta(
                             transaction.transaction_status_meta,
                         )),
                         index: transaction.index as u64,
@@ -163,8 +163,8 @@ impl ProtobufMessage<'_> {
                     UpdateOneof::BlockMeta(SubscribeUpdateBlockMeta {
                         slot: blockinfo.slot,
                         blockhash: blockinfo.blockhash.to_string(),
-                        rewards: Some(convert_to::create_rewards_obj(
-                            &blockinfo.rewards.rewards,
+                        rewards: Some(convert::create_rewards_obj(
+                            blockinfo.rewards.rewards,
                             blockinfo.rewards.num_partitions,
                         )),
                         block_time: blockinfo.block_time.map(convert_to::create_timestamp),

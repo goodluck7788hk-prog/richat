@@ -2,9 +2,12 @@ pub mod fixtures {
     pub const BANK_ID: u64 = 123_456_789; // multi-byte varint
 
     use {
-        agave_geyser_plugin_interface::geyser_plugin_interface::{
-            ReplicaAccountInfoV3, ReplicaBlockInfoV4, ReplicaEntryInfoV2, ReplicaTransactionInfoV3,
-            SlotStatus as GeyserSlotStatus,
+        agave_geyser_plugin_interface::{
+            geyser_plugin_interface::{
+                ReplicaAccountInfoV3, ReplicaBlockInfoV5, ReplicaEntryInfoV2,
+                ReplicaTransactionInfoV4, SlotStatus as GeyserSlotStatus,
+            },
+            transaction_status_meta as mirror,
         },
         prost::Message,
         richat_proto::{
@@ -26,10 +29,109 @@ pub mod fixtures {
             versioned::VersionedTransaction,
         },
         solana_transaction_status::{
-            ConfirmedBlock, RewardsAndNumPartitions, TransactionStatusMeta,
+            ConfirmedBlock, Reward, RewardsAndNumPartitions, TransactionStatusMeta,
         },
         std::{collections::HashSet, fs},
     };
+
+    // Fixtures are generated once per process and borrowed by every replica, so the borrowed
+    // geyser mirror types are built once and leaked rather than rebuilt on each `to_replica`.
+    fn leak<T>(value: T) -> &'static T {
+        Box::leak(Box::new(value))
+    }
+
+    fn leak_slice<T>(values: Vec<T>) -> &'static [T] {
+        values.leak()
+    }
+
+    fn mirror_reward(reward: &'static Reward) -> mirror::Reward<'static> {
+        mirror::Reward {
+            pubkey: &reward.pubkey,
+            lamports: reward.lamports,
+            post_balance: reward.post_balance,
+            reward_type: reward.reward_type,
+            commission: reward.commission,
+            commission_bps: reward.commission_bps,
+        }
+    }
+
+    fn mirror_rewards(rewards: &'static [Reward]) -> &'static [mirror::Reward<'static>] {
+        leak_slice(rewards.iter().map(mirror_reward).collect())
+    }
+
+    fn mirror_token_balances(
+        balances: &'static [solana_transaction_status::TransactionTokenBalance],
+    ) -> &'static [mirror::TransactionTokenBalance<'static>] {
+        leak_slice(
+            balances
+                .iter()
+                .map(|balance| mirror::TransactionTokenBalance {
+                    account_index: balance.account_index,
+                    mint: &balance.mint,
+                    ui_token_amount: mirror::UiTokenAmount {
+                        ui_amount: balance.ui_token_amount.ui_amount,
+                        decimals: balance.ui_token_amount.decimals,
+                        amount: &balance.ui_token_amount.amount,
+                        ui_amount_string: &balance.ui_token_amount.ui_amount_string,
+                    },
+                    owner: &balance.owner,
+                    program_id: &balance.program_id,
+                })
+                .collect(),
+        )
+    }
+
+    pub fn mirror_transaction_status_meta(
+        meta: TransactionStatusMeta,
+    ) -> &'static mirror::TransactionStatusMeta<'static> {
+        let meta = leak(meta);
+        leak(mirror::TransactionStatusMeta {
+            status: meta.status.as_ref().map(|_| ()),
+            fee: meta.fee,
+            pre_balances: &meta.pre_balances,
+            post_balances: &meta.post_balances,
+            inner_instructions: meta.inner_instructions.as_ref().map(|ixs| {
+                leak_slice(
+                    ixs.iter()
+                        .map(|ixs| mirror::InnerInstructions {
+                            index: ixs.index,
+                            instructions: leak_slice(
+                                ixs.instructions
+                                    .iter()
+                                    .map(|ix| mirror::InnerInstruction {
+                                        instruction: &ix.instruction,
+                                        stack_height: ix.stack_height,
+                                    })
+                                    .collect(),
+                            ),
+                        })
+                        .collect(),
+                )
+            }),
+            log_messages: meta
+                .log_messages
+                .as_ref()
+                .map(|logs| leak_slice(logs.iter().map(String::as_str).collect())),
+            pre_token_balances: meta
+                .pre_token_balances
+                .as_deref()
+                .map(mirror_token_balances),
+            post_token_balances: meta
+                .post_token_balances
+                .as_deref()
+                .map(mirror_token_balances),
+            rewards: meta.rewards.as_deref().map(mirror_rewards),
+            loaded_addresses: &meta.loaded_addresses,
+            return_data: meta.return_data.as_ref().map(|return_data| {
+                mirror::TransactionReturnData {
+                    program_id: return_data.program_id,
+                    data: &return_data.data,
+                }
+            }),
+            compute_units_consumed: meta.compute_units_consumed,
+            cost_units: meta.cost_units,
+        })
+    }
 
     pub fn load_predefined_blocks() -> Vec<(Slot, ConfirmedBlock)> {
         fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/blocks"))
@@ -179,17 +281,18 @@ pub mod fixtures {
         slot: Slot,
         block: ConfirmedBlock,
         rewards: RewardsAndNumPartitions,
+        rewards_mirror: &'static mirror::RewardsAndNumPartitions<'static>,
         entry_count: u64,
     }
 
     impl GeneratedBlockMeta {
-        pub fn to_replica(&self) -> ReplicaBlockInfoV4<'_> {
-            ReplicaBlockInfoV4 {
+        pub fn to_replica(&self) -> ReplicaBlockInfoV5<'_> {
+            ReplicaBlockInfoV5 {
                 parent_slot: self.block.parent_slot,
                 slot: self.slot,
                 parent_blockhash: &self.block.previous_blockhash,
                 blockhash: &self.block.blockhash,
-                rewards: &self.rewards,
+                rewards: self.rewards_mirror,
                 block_time: self.block.block_time,
                 block_height: self.block.block_height,
                 executed_transaction_count: self.block.transactions.len() as u64,
@@ -224,18 +327,24 @@ pub mod fixtures {
                     rewards: block.rewards.to_owned(),
                     num_partitions: block.num_partitions,
                 };
+                let rewards_mirror = leak(mirror::RewardsAndNumPartitions {
+                    rewards: mirror_rewards(leak_slice(rewards.rewards.clone())),
+                    num_partitions: rewards.num_partitions,
+                });
 
                 [
                     GeneratedBlockMeta {
                         slot,
                         block: block.clone(),
                         rewards: rewards.clone(),
+                        rewards_mirror,
                         entry_count: 0,
                     },
                     GeneratedBlockMeta {
                         slot,
                         block,
                         rewards,
+                        rewards_mirror,
                         entry_count: 42,
                     },
                 ]
@@ -378,17 +487,18 @@ pub mod fixtures {
         pub is_vote: bool,
         pub versioned_transaction: VersionedTransaction,
         pub transaction_status_meta: TransactionStatusMeta,
+        pub transaction_status_meta_mirror: &'static mirror::TransactionStatusMeta<'static>,
         pub index: usize,
     }
 
     impl GeneratedTransaction {
-        pub const fn to_replica(&self) -> (Slot, ReplicaTransactionInfoV3<'_>) {
-            let replica = ReplicaTransactionInfoV3 {
+        pub const fn to_replica(&self) -> (Slot, ReplicaTransactionInfoV4<'_>) {
+            let replica = ReplicaTransactionInfoV4 {
                 signature: &self.signature,
                 message_hash: &self.message_hash,
                 is_vote: self.is_vote,
                 transaction: &self.versioned_transaction,
-                transaction_status_meta: &self.transaction_status_meta,
+                transaction_status_meta: self.transaction_status_meta_mirror,
                 index: self.index,
             };
             (self.slot, replica)
@@ -438,15 +548,19 @@ pub mod fixtures {
                         )
                         .expect("failed to create sanitized transaction");
 
+                        let transaction_status_meta = transaction
+                            .get_status_meta()
+                            .expect("failed to get transaction status meta");
                         GeneratedTransaction {
                             slot,
                             signature: *sanitized_transaction.signature(),
                             message_hash: *sanitized_transaction.message_hash(),
                             is_vote: sanitized_transaction.is_simple_vote_transaction(),
                             versioned_transaction,
-                            transaction_status_meta: transaction
-                                .get_status_meta()
-                                .expect("failed to get transaction status meta"),
+                            transaction_status_meta_mirror: mirror_transaction_status_meta(
+                                transaction_status_meta.clone(),
+                            ),
+                            transaction_status_meta,
                             index,
                         }
                     })

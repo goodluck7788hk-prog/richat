@@ -1,8 +1,11 @@
 use {
     crate::stream::handle_stream,
-    agave_geyser_plugin_interface::geyser_plugin_interface::{
-        ReplicaAccountInfoV3, ReplicaBlockInfoV4, ReplicaEntryInfoV2, ReplicaTransactionInfoV3,
-        SlotStatus as GeyserSlotStatus,
+    agave_geyser_plugin_interface::{
+        geyser_plugin_interface::{
+            ReplicaAccountInfoV3, ReplicaBlockInfoV5, ReplicaEntryInfoV2, ReplicaTransactionInfoV4,
+            SlotStatus as GeyserSlotStatus,
+        },
+        transaction_status_meta as mirror,
     },
     anyhow::Context,
     clap::{Args, Subcommand},
@@ -27,7 +30,7 @@ use {
     solana_clock::Slot,
     solana_message::{LegacyMessage, Message, SanitizedMessage},
     solana_transaction::sanitized::SanitizedTransaction,
-    solana_transaction_status::TransactionWithStatusMeta,
+    solana_transaction_status::{Reward, TransactionTokenBalance, TransactionWithStatusMeta},
     std::{collections::HashSet, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration},
     tonic::service::Interceptor,
     tracing::info,
@@ -506,7 +509,67 @@ fn convert_prost_to_raw(msg: &SubscribeUpdate) -> anyhow::Result<Option<Vec<u8>>
                 }
             };
             let versioned_transaction = tx_with_meta.transaction;
-            let transaction_status_meta = tx_with_meta.meta;
+            let meta = tx_with_meta.meta;
+            // the geyser interface borrows every nested slice, so build each level bottom-up
+            let inner_instruction_vecs = meta.inner_instructions.as_ref().map(|ixs| {
+                ixs.iter()
+                    .map(|ixs| {
+                        ixs.instructions
+                            .iter()
+                            .map(|ix| mirror::InnerInstruction {
+                                instruction: &ix.instruction,
+                                stack_height: ix.stack_height,
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let inner_instructions = meta
+                .inner_instructions
+                .as_ref()
+                .zip(inner_instruction_vecs.as_ref())
+                .map(|(ixs, instructions)| {
+                    ixs.iter()
+                        .zip(instructions)
+                        .map(|(ixs, instructions)| mirror::InnerInstructions {
+                            index: ixs.index,
+                            instructions,
+                        })
+                        .collect::<Vec<_>>()
+                });
+            let log_messages = meta
+                .log_messages
+                .as_ref()
+                .map(|logs| logs.iter().map(String::as_str).collect::<Vec<_>>());
+            let pre_token_balances = meta
+                .pre_token_balances
+                .as_deref()
+                .map(mirror_token_balances);
+            let post_token_balances = meta
+                .post_token_balances
+                .as_deref()
+                .map(mirror_token_balances);
+            let rewards = meta.rewards.as_deref().map(mirror_rewards);
+            let transaction_status_meta = mirror::TransactionStatusMeta {
+                status: meta.status.as_ref().map(|_| ()),
+                fee: meta.fee,
+                pre_balances: &meta.pre_balances,
+                post_balances: &meta.post_balances,
+                inner_instructions: inner_instructions.as_deref(),
+                log_messages: log_messages.as_deref(),
+                pre_token_balances: pre_token_balances.as_deref(),
+                post_token_balances: post_token_balances.as_deref(),
+                rewards: rewards.as_deref(),
+                loaded_addresses: &meta.loaded_addresses,
+                return_data: meta.return_data.as_ref().map(|return_data| {
+                    mirror::TransactionReturnData {
+                        program_id: return_data.program_id,
+                        data: &return_data.data,
+                    }
+                }),
+                compute_units_consumed: meta.compute_units_consumed,
+                cost_units: meta.cost_units,
+            };
             let signature = tx
                 .signature
                 .as_slice()
@@ -517,7 +580,7 @@ fn convert_prost_to_raw(msg: &SubscribeUpdate) -> anyhow::Result<Option<Vec<u8>>
             let msg = ProtobufMessage::Transaction {
                 slot: *slot,
                 bank_id: *bank_id,
-                transaction: &ReplicaTransactionInfoV3 {
+                transaction: &ReplicaTransactionInfoV4 {
                     signature: &signature,
                     message_hash: &message_hash,
                     is_vote: tx.is_vote,
@@ -543,19 +606,24 @@ fn convert_prost_to_raw(msg: &SubscribeUpdate) -> anyhow::Result<Option<Vec<u8>>
             msg.encode_with_timestamp(ProtobufEncoder::Raw, created_at)
         }
         Some(UpdateOneof::BlockMeta(meta)) => {
+            let rewards = convert_from::create_rewards_obj(
+                meta.rewards
+                    .clone()
+                    .ok_or(anyhow::anyhow!("no rewards message"))?,
+            )
+            .map_err(|error| anyhow::anyhow!(error))?;
+            let rewards_list = mirror_rewards(&rewards.rewards);
             let msg = ProtobufMessage::BlockMeta {
                 bank_id: meta.bank_id,
-                blockinfo: &ReplicaBlockInfoV4 {
+                blockinfo: &ReplicaBlockInfoV5 {
                     parent_slot: meta.parent_slot,
                     slot: meta.slot,
                     parent_blockhash: &meta.parent_blockhash,
                     blockhash: &meta.blockhash,
-                    rewards: &convert_from::create_rewards_obj(
-                        meta.rewards
-                            .clone()
-                            .ok_or(anyhow::anyhow!("no rewards message"))?,
-                    )
-                    .map_err(|error| anyhow::anyhow!(error))?,
+                    rewards: &mirror::RewardsAndNumPartitions {
+                        rewards: &rewards_list,
+                        num_partitions: rewards.num_partitions,
+                    },
                     block_time: meta.block_time.map(|b| b.timestamp),
                     block_height: meta.block_height.map(|b| b.block_height),
                     executed_transaction_count: meta.executed_transaction_count,
@@ -566,4 +634,38 @@ fn convert_prost_to_raw(msg: &SubscribeUpdate) -> anyhow::Result<Option<Vec<u8>>
         }
         _ => return Ok(None),
     }))
+}
+
+fn mirror_rewards(rewards: &[Reward]) -> Vec<mirror::Reward<'_>> {
+    rewards
+        .iter()
+        .map(|reward| mirror::Reward {
+            pubkey: &reward.pubkey,
+            lamports: reward.lamports,
+            post_balance: reward.post_balance,
+            reward_type: reward.reward_type,
+            commission: reward.commission,
+            commission_bps: reward.commission_bps,
+        })
+        .collect()
+}
+
+fn mirror_token_balances(
+    balances: &[TransactionTokenBalance],
+) -> Vec<mirror::TransactionTokenBalance<'_>> {
+    balances
+        .iter()
+        .map(|balance| mirror::TransactionTokenBalance {
+            account_index: balance.account_index,
+            mint: &balance.mint,
+            ui_token_amount: mirror::UiTokenAmount {
+                ui_amount: balance.ui_token_amount.ui_amount,
+                decimals: balance.ui_token_amount.decimals,
+                amount: &balance.ui_token_amount.amount,
+                ui_amount_string: &balance.ui_token_amount.ui_amount_string,
+            },
+            owner: &balance.owner,
+            program_id: &balance.program_id,
+        })
+        .collect()
 }

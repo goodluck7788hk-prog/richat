@@ -1,0 +1,321 @@
+---
+# Stage-only build of Agave: clones source and runs the same install command
+# that mainnet-rpc/install_agave.yml uses (./scripts/cargo-install-all.sh .)
+# inside an isolated staging directory. The compiled tree therefore has the
+# *same layout* as a live install (bin/, bin/sdk/, perf-libs/ …).
+#
+# Does NOT modify any production state on the target host:
+#   - active_release symlinks (untouched)
+#   - /home/solv/.profile (untouched)
+#   - systemd units (untouched)
+#   - validator process (NOT restarted)
+#
+# After this playbook completes, the operator must manually swap the symlinks
+# and restart the service. The final task prints the exact commands.
+#
+# Usage:
+#   ansible-playbook -i <inv> mainnet-rpc/build_agave_staged.yml \
+#     --limit <host> -e agave_version=3.1.14
+#
+# If `-e agave_version=` is omitted, mainnet_rpcs.version_agave from
+# ~/.slv/versions.yml is used.
+- name: Build Agave into staging directory (no live changes)
+  hosts: all
+  become: true
+  vars_files:
+    - ~/.slv/versions.yml
+    - '{{ playbook_dir }}/staged_compatibility.yml'
+  vars:
+    agave_repo: https://github.com/anza-xyz/agave.git
+    staging_root: '/home/solv/agave-staging'
+    # CPU-specific codegen (2026-09-29). agave's own .cargo/config.toml pins
+    # `-Ctarget-cpu=x86-64-v2` (lowest common denominator for release binaries);
+    # RUSTFLAGS overrides it. We build ON the host that runs the binary, so
+    # `native` = that host's CPU (znver5 on EPYC 9375F). Never copy a native
+    # build to a host with an older/different CPU. Override: -e agave_rustflags=...
+    # NOTE: slv's patch_sha256.yml is deliberately NOT replicated here — it only
+    # swaps the 2-slice `hashv(&[hash, mixin])` in Poh::record(), which the
+    # optimized crate routes to its default path (fast path needs ONE 32-byte slice),
+    # and it clones an unpinned third-party repo. See UPGRADE.md 陷阱.
+    agave_rustflags: "-C target-cpu=native"
+
+  tasks:
+    - name: Resolve agave version (override with -e agave_version=)
+      set_fact:
+        agave_version_resolved: "v{{ agave_version | default(mainnet_rpcs.version_agave | default('', true), true) }}"
+
+    - name: Ensure agave version is resolved
+      assert:
+        that:
+          - agave_version_resolved is match('^v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$')
+          - not agave_version_resolved is match('^v4[.][34][.]') or agave_version_resolved[1:] in staged_agave_toolchains
+        fail_msg: "agave_version must be provided (via -e agave_version= or mainnet_rpcs.version_agave in ~/.slv/versions.yml)"
+
+    - name: Compute staging paths for this version
+      set_fact:
+        version_root: "{{ staging_root }}/{{ agave_version_resolved }}"
+        src_dir:      "{{ staging_root }}/{{ agave_version_resolved }}/src"
+        # cargo-install-all.sh aggregates everything that should be shipped
+        # (validator + dev-bins like agave-ledger-tool + perf-libs/) into
+        # <src>/bin/. Use that as the canonical source dir; switch_agave_staged.yml
+        # auto-detects this layout vs the legacy target/release/ one.
+        bin_dir:      "{{ staging_root }}/{{ agave_version_resolved }}/src/bin"
+        active_bin:   '/home/solv/.local/share/solana/install/active_release/bin'
+
+    - name: Refuse to overwrite active or running Agave staging paths
+      shell: |
+        set -euo pipefail
+        target=$(readlink -m {{ version_root | quote }})
+        process_id=$(systemctl show -p MainPID --value solv.service)
+        for candidate in {{ active_bin | quote }}/agave-validator "/proc/${process_id:-0}/exe"; do
+          resolved=$(readlink -f "$candidate" 2>/dev/null || true)
+          case "$resolved" in
+            "$target"|"$target"/*) echo "Refusing to rebuild active or running tree: $resolved" >&2; exit 1 ;;
+          esac
+        done
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Show staging plan
+      debug:
+        msg: |
+          Will build agave {{ agave_version_resolved }} into:
+            src:  {{ src_dir }}
+            bins: {{ bin_dir }}
+          NOT touched:
+            - {{ active_bin }}
+            - /home/solv/.profile
+            - any systemd unit / validator process
+
+    - name: Check Rust toolchain is present
+      become: no
+      shell: |
+        set -e
+        if [ -f "$HOME/.cargo/env" ]; then
+          # shellcheck disable=SC1091
+          source "$HOME/.cargo/env"
+        fi
+        command -v rustc
+        rustc --version
+      args:
+        executable: /bin/bash
+      environment:
+        PATH: "/home/solv/.cargo/bin:{{ ansible_env.PATH }}"
+      register: rust_check
+      changed_when: false
+      failed_when: false
+
+    - name: Fail if Rust toolchain is missing
+      assert:
+        that:
+          - rust_check.rc == 0
+        fail_msg: |
+          Rust toolchain not found on remote (rc={{ rust_check.rc }}).
+          Looked for: $HOME/.cargo/bin/rustc and /home/solv/.cargo/bin/rustc
+          stderr: {{ rust_check.stderr | default('') }}
+          Run: ansible-playbook -i <inv> mainnet-validator/install_rust.yml --limit <host>
+
+    - name: Ensure build dependencies are installed
+      apt:
+        name:
+          - build-essential
+          - pkg-config
+          - libssl-dev
+          - libudev-dev
+          - libclang-dev
+          - cmake
+          - protobuf-compiler
+          - git
+          - curl
+        state: present
+        update_cache: yes
+
+    - name: Ensure staging directories exist
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: solv
+        group: solv
+        mode: "0755"
+      loop:
+        - "{{ staging_root }}"
+        - "{{ version_root }}"
+
+    - name: Mark staging build incomplete
+      copy:
+        content: "Build incomplete; do not switch to this tree.\n"
+        dest: "{{ version_root }}/.build-incomplete"
+        owner: solv
+        group: solv
+        mode: "0644"
+
+    - name: Git clone agave at requested tag
+      become: no
+      git:
+        repo: "{{ agave_repo }}"
+        dest: "{{ src_dir }}"
+        version: "{{ agave_version_resolved }}"
+        update: yes
+        force: yes
+
+    - name: Validate staged Agave toolchain
+      shell: |
+        set -euo pipefail
+        toolchain=$(awk -F'"' '/^channel *=/{print $2; exit}' {{ src_dir | quote }}/rust-toolchain.toml)
+        test "$toolchain" = {{ staged_agave_toolchains.get(agave_version_resolved[1:], '') | quote }}
+        {% if agave_version_resolved[1:] in staged_agave_commits %}
+        test "$(git -C {{ src_dir | quote }} rev-parse HEAD)" = {{ staged_agave_commits[agave_version_resolved[1:]] | quote }}
+        {% endif %}
+      args:
+        executable: /bin/bash
+      when: agave_version_resolved is match('^v4[.][34][.]')
+      changed_when: false
+
+    # Use the same install path as mainnet-rpc/install_agave.yml so the
+    # staging tree has identical layout (bin/, bin/sdk/, perf-libs/, …) to
+    # what `install_agave.yml` produces on the live machine. The script
+    # internally calls `cargo install` per binary crate and additionally
+    # stages SDK + perf-libs scaffolding that a plain `cargo build --release`
+    # would skip.
+    #
+    - name: Build and install Agave (./scripts/cargo-install-all.sh .)
+      become: no
+      shell: |
+        set -e
+        source "$HOME/.cargo/env"
+        cd {{ src_dir | quote }}
+        ./scripts/cargo-install-all.sh .
+        git diff --exit-code -- Cargo.lock
+      args:
+        executable: /bin/bash
+      environment:
+        PATH: "/home/solv/.cargo/bin:{{ ansible_env.PATH }}"
+        RUSTFLAGS: "{{ agave_rustflags }}"
+      register: build_result
+
+    - name: Verify agave-validator was produced (in cargo-install-all bin/ dir)
+      stat:
+        path: "{{ src_dir }}/bin/agave-validator"
+      register: agave_validator_stat
+
+    - name: Fail if agave-validator was not produced
+      assert:
+        that:
+          - agave_validator_stat.stat.exists
+        fail_msg: |
+          Build failed: {{ src_dir }}/bin/agave-validator not found.
+          cargo-install-all.sh exited rc={{ build_result.rc | default('?') }}.
+          Last stderr lines:
+          {{ build_result.stderr_lines[-30:] | default([]) | join("\n") if build_result.stderr_lines is defined else '(no stderr)' }}
+
+    - name: Read version reported by built binary
+      become: no
+      shell: "{{ bin_dir }}/agave-validator --version"
+      register: built_ver
+      changed_when: false
+
+    - name: Verify built version matches requested version
+      assert:
+        that:
+          - built_ver.stdout.split() | length >= 2
+          - built_ver.stdout.split()[0] == 'agave-validator'
+          - built_ver.stdout.split()[1] == agave_version_resolved[1:]
+        fail_msg: "Requested {{ agave_version_resolved }}, but the binary reports {{ built_ver.stdout }}"
+
+    # Provenance record: answers "was this built for this CPU?" without guessing
+    # from binaries. switch-agave.sh prints it in its dry-run.
+    - name: Write BUILD_INFO next to the staged tree
+      become: no
+      shell: |
+        set -euo pipefail
+        source "$HOME/.cargo/env"
+        cd {{ src_dir | quote }}
+        source_commit=$(git rev-parse HEAD)
+        toolchain=$(rustc --version)
+        lock_sha256=$(sha256sum Cargo.lock | cut -d' ' -f1)
+        {
+          echo "built_at:      $(date -Iseconds)"
+          echo "agave_version: {{ agave_version_resolved }}"
+        {% if agave_version_resolved[1:] in staged_agave_geyser_interfaces %}
+          echo "geyser_interface: {{ staged_agave_geyser_interfaces[agave_version_resolved[1:]] }}"
+        {% endif %}
+          echo "git_commit:    $source_commit"
+          echo "rustc:         $toolchain"
+          echo "lock_sha256:   $lock_sha256"
+          echo "RUSTFLAGS:     {{ agave_rustflags }}"
+          echo "native_cpu:    $(rustc --print target-cpus | sed -n 's/.*(currently \(.*\))\./\1/p')"
+          echo "host_cpu:      $(lscpu | sed -n 's/^Model name: *//p' | head -1)"
+        } > {{ version_root | quote }}/BUILD_INFO.tmp
+        mv {{ version_root | quote }}/BUILD_INFO.tmp {{ version_root | quote }}/BUILD_INFO
+        cd {{ version_root | quote }}
+        find -L src/bin -type f -exec sha256sum '{}' + > SHA256SUMS.tmp
+        for library in src/target/release/deps/lib*.so; do
+          [ -f "$library" ] || continue
+          sha256sum "$library" >> SHA256SUMS.tmp
+        done
+        sha256sum BUILD_INFO >> SHA256SUMS.tmp
+        mv SHA256SUMS.tmp SHA256SUMS
+        sha256sum --check SHA256SUMS
+        rm .build-incomplete
+        cat BUILD_INFO
+      args:
+        executable: /bin/bash
+      environment:
+        PATH: "/home/solv/.cargo/bin:{{ ansible_env.PATH }}"
+      register: build_info
+      changed_when: true
+
+    - name: Read version reported by current active binary (if any)
+      become: no
+      shell: "{{ active_bin }}/agave-validator --version 2>/dev/null || echo '(active binary not present)'"
+      register: active_ver
+      changed_when: false
+      failed_when: false
+
+    - name: Print build summary and manual switch instructions
+      debug:
+        msg: |
+          ──────────────────────────────────────────────────────────────
+          BUILD COMPLETE — production state UNCHANGED
+          ──────────────────────────────────────────────────────────────
+          Host:           {{ inventory_hostname }}
+          Built version:  {{ built_ver.stdout }}
+          Active version: {{ active_ver.stdout }}
+          Staged bins:    {{ bin_dir }}
+
+          BUILD_INFO ({{ version_root }}/BUILD_INFO):
+          {{ build_info.stdout }}
+
+          To switch manually (run from your laptop):
+
+          # 1. Backup current active bin directory (recommended)
+          ssh {{ inventory_hostname }} '
+            sudo -u solv bash -c "cp -aL {{ active_bin }} /home/solv/active_release.bin.bak.$(date +%Y%m%d-%H%M%S)"
+          '
+
+          # 2. Atomically swap symlinks to staged binaries
+          ssh {{ inventory_hostname }} '
+            sudo -u solv bash -c "
+              BIN={{ bin_dir }}
+              ACTIVE={{ active_bin }}
+              for f in \$BIN/agave-* \$BIN/solana \$BIN/solana-*; do
+                [ -f \"\$f\" ] || continue
+                case \"\$f\" in *.d|*.rlib|*.so) continue;; esac
+                ln -sfn \"\$f\" \"\$ACTIVE/\$(basename \"\$f\")\"
+              done
+            "
+          '
+
+          # 3. Restart the validator (check your systemd unit name first)
+          ssh {{ inventory_hostname }} 'sudo systemctl restart solv.service'
+
+          # 4. Watch startup logs
+          ssh {{ inventory_hostname }} 'sudo journalctl -u solv.service -f'
+
+          # 5. ROLLBACK if needed (replace TIMESTAMP with your backup tag)
+          # ssh {{ inventory_hostname }} '
+          #   sudo -u solv bash -c "rm -rf {{ active_bin }} && cp -a /home/solv/active_release.bin.bak.TIMESTAMP {{ active_bin }}" \
+          #   && sudo systemctl restart solv.service
+          # '
+          ──────────────────────────────────────────────────────────────

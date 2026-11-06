@@ -9,6 +9,7 @@ test-ledger
 
 # Rust
 target
+__pycache__/
 
 # IDE
 .idea

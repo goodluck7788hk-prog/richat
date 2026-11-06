@@ -1,6 +1,7 @@
 use {
-    agave_geyser_plugin_interface::geyser_plugin_interface::{
-        ReplicaBlockFooterInfo, ReplicaEntryUpdateParentInfo,
+    agave_geyser_plugin_interface::{
+        block_footer::{BlockFinalizationCert, VersionedBlockFooter, VotesAggregate},
+        geyser_plugin_interface::{ReplicaBlockFooterInfo, ReplicaEntryUpdateParentInfo},
     },
     log::warn,
     richat_proto::geyser::{
@@ -8,9 +9,8 @@ use {
         BlockFooterSkipRewardCert, BlockFooterVotesAggregate, SubscribeUpdateBlockFooter,
         SubscribeUpdateEntryUpdateParent,
     },
-    solana_bls_signatures::{BlsError, SignatureCompressed},
+    solana_bls_signatures::{BlsError, signature::AsSignatureAffine},
     solana_clock::BankId,
-    solana_entry::block_component::{BlockFinalizationCert, VersionedBlockFooter, VotesAggregate},
 };
 
 fn aggregate(signature: &[u8], block_id: &[u8], bitmap: &[u8]) -> BlockFooterVotesAggregate {
@@ -26,12 +26,8 @@ fn votes_aggregate(
     value: &VotesAggregate,
     block_id: &[u8],
 ) -> Result<BlockFooterVotesAggregate, BlsError> {
-    let signature = SignatureCompressed::try_from(&value.uncompress_signature()?)?;
-    Ok(aggregate(
-        &signature.0,
-        block_id,
-        &value.clone().into_bitmap(),
-    ))
+    value.signature.try_as_affine()?;
+    Ok(aggregate(&value.signature.0, block_id, value.bitmap))
 }
 
 fn block_final_cert(cert: &BlockFinalizationCert) -> Result<BlockFooterFinalCert, BlsError> {
@@ -67,14 +63,14 @@ pub fn create_block_footer(
         bank_id,
         bank_hash: footer.bank_hash.as_ref().to_vec(),
         block_producer_time_nanos: footer.block_producer_time_nanos,
-        block_user_agent: footer.block_user_agent.clone(),
+        block_user_agent: footer.block_user_agent.to_vec(),
         block_final_cert,
         skip_reward_cert: footer
             .skip_reward_cert
             .as_ref()
             .map(|cert| BlockFooterSkipRewardCert {
                 slot: cert.slot,
-                aggregate: Some(aggregate(&cert.signature.0, &[], cert.to_bitmap())),
+                aggregate: Some(aggregate(&cert.signature.0, &[], cert.bitmap)),
             }),
         notar_reward_cert: footer.notar_reward_cert.as_ref().map(|cert| {
             BlockFooterNotarRewardCert {
@@ -82,7 +78,7 @@ pub fn create_block_footer(
                 aggregate: Some(aggregate(
                     &cert.signature.0,
                     cert.block_id.as_ref(),
-                    cert.bitmap(),
+                    cert.bitmap,
                 )),
             }
         }),

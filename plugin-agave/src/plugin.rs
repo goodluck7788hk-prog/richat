@@ -284,15 +284,7 @@ impl GeyserPlugin for Plugin {
         slot: u64,
         bank_id: BankId,
     ) -> PluginResult<()> {
-        let transaction = match transaction {
-            ReplicaTransactionInfoVersions::V0_0_1(_info) => {
-                unreachable!("ReplicaAccountInfoVersions::V0_0_1 is not supported")
-            }
-            ReplicaTransactionInfoVersions::V0_0_2(_info) => {
-                unreachable!("ReplicaAccountInfoVersions::V0_0_2 is not supported")
-            }
-            ReplicaTransactionInfoVersions::V0_0_3(info) => info,
-        };
+        let ReplicaTransactionInfoVersions::V0_0_4(transaction) = transaction;
 
         let inner = self.inner.as_ref().expect("initialized");
         inner.messages.push(
@@ -333,18 +325,7 @@ impl GeyserPlugin for Plugin {
         blockinfo: ReplicaBlockInfoVersions<'_>,
         bank_id: BankId,
     ) -> PluginResult<()> {
-        let blockinfo = match blockinfo {
-            ReplicaBlockInfoVersions::V0_0_1(_info) => {
-                unreachable!("ReplicaBlockInfoVersions::V0_0_1 is not supported")
-            }
-            ReplicaBlockInfoVersions::V0_0_2(_info) => {
-                unreachable!("ReplicaBlockInfoVersions::V0_0_2 is not supported")
-            }
-            ReplicaBlockInfoVersions::V0_0_3(_info) => {
-                unreachable!("ReplicaBlockInfoVersions::V0_0_3 is not supported")
-            }
-            ReplicaBlockInfoVersions::V0_0_4(info) => info,
-        };
+        let ReplicaBlockInfoVersions::V0_0_5(blockinfo) = blockinfo;
 
         let inner = self.inner.as_ref().expect("initialized");
         inner.messages.push(
@@ -360,7 +341,7 @@ impl GeyserPlugin for Plugin {
         block_footer: ReplicaBlockFooterInfoVersions,
         bank_id: BankId,
     ) -> PluginResult<()> {
-        let ReplicaBlockFooterInfoVersions::V0_0_1(footer) = block_footer;
+        let ReplicaBlockFooterInfoVersions::V0_0_2(footer) = block_footer;
 
         let inner = self.inner.as_ref().expect("initialized");
         if inner.block_footer {

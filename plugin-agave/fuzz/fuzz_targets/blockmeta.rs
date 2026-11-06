@@ -1,10 +1,13 @@
 #![no_main]
 
 use {
-    agave_geyser_plugin_interface::geyser_plugin_interface::ReplicaBlockInfoV4,
+    agave_geyser_plugin_interface::{
+        geyser_plugin_interface::ReplicaBlockInfoV5,
+        transaction_status_meta::{Reward, RewardsAndNumPartitions},
+    },
     arbitrary::Arbitrary,
     richat_plugin_agave::protobuf::ProtobufMessage,
-    solana_transaction_status::{RewardType, RewardsAndNumPartitions},
+    solana_transaction_status::RewardType,
     std::time::SystemTime,
 };
 
@@ -54,22 +57,23 @@ pub struct FuzzBlockMeta<'a> {
 }
 
 libfuzzer_sys::fuzz_target!(|fuzz_blockmeta: FuzzBlockMeta| {
+    let rewards = fuzz_blockmeta
+        .rewards
+        .iter()
+        .map(|reward| Reward {
+            pubkey: &reward.pubkey,
+            lamports: reward.lamports,
+            post_balance: reward.post_balance,
+            reward_type: reward.reward_type.map(Into::into),
+            commission: reward.commission,
+            commission_bps: reward.commission_bps,
+        })
+        .collect::<Vec<_>>();
     let rewards_and_num_partitions = RewardsAndNumPartitions {
-        rewards: fuzz_blockmeta
-            .rewards
-            .iter()
-            .map(|reward| solana_transaction_status::Reward {
-                pubkey: reward.pubkey.to_owned(),
-                lamports: reward.lamports,
-                post_balance: reward.post_balance,
-                reward_type: reward.reward_type.map(Into::into),
-                commission: reward.commission,
-                commission_bps: reward.commission_bps,
-            })
-            .collect(),
+        rewards: &rewards,
         num_partitions: fuzz_blockmeta.num_partitions,
     };
-    let blockinfo = ReplicaBlockInfoV4 {
+    let blockinfo = ReplicaBlockInfoV5 {
         parent_slot: fuzz_blockmeta.parent_slot,
         parent_blockhash: fuzz_blockmeta.parent_blockhash,
         slot: fuzz_blockmeta.slot,

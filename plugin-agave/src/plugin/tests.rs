@@ -104,7 +104,7 @@ fn every_bank_callback_preserves_bank_id_for_both_encoders() {
         let (slot, transaction) = transaction.to_replica();
         plugin
             .notify_transaction_for_bank(
-                ReplicaTransactionInfoVersions::V0_0_3(&transaction),
+                ReplicaTransactionInfoVersions::V0_0_4(&transaction),
                 slot,
                 16_385,
             )
@@ -127,7 +127,7 @@ fn every_bank_callback_preserves_bank_id_for_both_encoders() {
         let block = generate_block_metas().into_iter().next().unwrap();
         let block = block.to_replica();
         plugin
-            .notify_block_metadata_for_bank(ReplicaBlockInfoVersions::V0_0_4(&block), 16_385)
+            .notify_block_metadata_for_bank(ReplicaBlockInfoVersions::V0_0_5(&block), 16_385)
             .unwrap();
         let UpdateOneof::BlockMeta(update) = next_update(&mut stream) else {
             panic!("expected block meta")
@@ -160,10 +160,10 @@ fn legacy_slot_callback_keeps_bank_id_absent() {
 #[test]
 fn optional_callbacks_emit_only_when_their_own_flag_is_enabled() {
     use {
-        agave_geyser_plugin_interface::geyser_plugin_interface::{
-            ReplicaBlockFooterInfo, ReplicaEntryUpdateParentInfo,
+        agave_geyser_plugin_interface::{
+            block_footer::{BlockFooterV1, VersionedBlockFooter},
+            geyser_plugin_interface::{ReplicaBlockFooterInfo, ReplicaEntryUpdateParentInfo},
         },
-        solana_entry::block_component::{BlockFooterV1, VersionedBlockFooter},
         solana_hash::Hash,
     };
 
@@ -171,7 +171,7 @@ fn optional_callbacks_emit_only_when_their_own_flag_is_enabled() {
     let footer = VersionedBlockFooter::V1(BlockFooterV1 {
         bank_hash: Hash::new_from_array([7; 32]),
         block_producer_time_nanos: 99,
-        block_user_agent: b"agent".to_vec(),
+        block_user_agent: b"agent",
         block_final_cert: None,
         skip_reward_cert: None,
         notar_reward_cert: None,
@@ -203,7 +203,7 @@ fn optional_callbacks_emit_only_when_their_own_flag_is_enabled() {
                 .unwrap();
             assert_eq!(plugin.block_footer_notifications_enabled(), block_footer);
             plugin
-                .notify_block_footer(ReplicaBlockFooterInfoVersions::V0_0_1(&footer), 16_385)
+                .notify_block_footer(ReplicaBlockFooterInfoVersions::V0_0_2(&footer), 16_385)
                 .unwrap();
             plugin
                 .notify_entry_update_parent(ReplicaEntryUpdateParentInfoVersions::V0_0_1(&parent))

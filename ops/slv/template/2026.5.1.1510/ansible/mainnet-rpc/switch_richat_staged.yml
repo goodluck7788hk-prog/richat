@@ -1,0 +1,462 @@
+---
+# Switch the active richat plugin to a previously staged release.
+#
+# Pre-conditions:
+#   - The target version was built via build_richat_staged.yml first
+#     (artifact exists at /home/solv/richat-geyser/releases/<version>/librichat_plugin_agave.so).
+#
+# What this does:
+#   - Records the current symlink target (so you can roll back).
+#   - Repoints two symlinks to the new release:
+#       /home/solv/richat-geyser/current        -> releases/<version>/
+#       /home/solv/librichat_plugin_agave.so    -> releases/<version>/librichat_plugin_agave.so
+#   - The geyser plugin is loaded at validator startup, so the swap only
+#     takes effect after `sudo systemctl restart solv.service`.
+#   - If the release also carries the richat DAEMON binary (built by
+#     build_richat_staged.yml since 2026-09-29), replaces /home/solv/richat
+#     (richat.service ExecStart) with a timestamped backup, via write-temp +
+#     atomic rename (the running daemon keeps its old inode). Older releases
+#     without a daemon binary: daemon step is skipped.
+#   - This playbook restarts NOTHING (neither solv.service nor richat.service).
+#
+# Usage:
+#   # Dry-run (default — only prints the plan):
+#   ansible-playbook -i <inv> mainnet-rpc/switch_richat_staged.yml \
+#     --limit <host> -e richat_version=richat-v11.0.0
+#
+#   # Apply (must explicitly confirm):
+#   ansible-playbook -i <inv> mainnet-rpc/switch_richat_staged.yml \
+#     --limit <host> -e richat_version=richat-v11.0.0 -e confirm=yes
+- name: Switch active Richat plugin to staged release
+  hosts: all
+  become: true
+  gather_facts: yes
+  vars_files:
+    - ~/.slv/versions.yml
+    - '{{ playbook_dir }}/staged_compatibility.yml'
+  vars:
+    richat_install_root: "/home/solv/richat-geyser"
+    richat_lib_name: "librichat_plugin_agave.so"
+    richat_daemon_name: "richat"
+    live_daemon: "/home/solv/richat"
+
+  tasks:
+    - name: Resolve richat version (overridable via -e richat_version=)
+      set_fact:
+        richat_version_resolved: "{{ richat_version | default(mainnet_rpcs.richat_version | default('', true), true) }}"
+
+    - name: Ensure richat_version is provided
+      assert:
+        that:
+          - richat_version_resolved is match('^[A-Za-z0-9][A-Za-z0-9._+-]*$')
+        fail_msg: "richat_version must be provided (via -e richat_version= or mainnet_rpcs.richat_version in ~/.slv/versions.yml)"
+
+    - name: Compute paths and flags
+      set_fact:
+        richat_release_dir: "{{ richat_install_root }}/releases/{{ richat_version_resolved }}"
+        target_so:         "{{ richat_install_root }}/releases/{{ richat_version_resolved }}/{{ richat_lib_name }}"
+        live_so_link:      "/home/solv/{{ richat_lib_name }}"
+        live_current_link: "{{ richat_install_root }}/current"
+        confirmed:         "{{ (confirm | default('no')) == 'yes' }}"
+
+    - name: Verify staged release artifact exists
+      stat:
+        path: "{{ target_so }}"
+      register: target_so_stat
+
+    - name: Fail if staged release artifact is missing
+      assert:
+        that:
+          - target_so_stat.stat.exists
+        fail_msg: |
+          No staged richat plugin found at {{ target_so }}.
+          Run: ~/.slv/scripts/build-richat-staged.sh {{ inventory_hostname }} {{ richat_version_resolved }}
+
+    - name: Check whether the release carries a daemon binary
+      stat:
+        path: "{{ richat_release_dir }}/{{ richat_daemon_name }}"
+        checksum_algorithm: sha256
+      register: target_daemon_stat
+
+    - name: Read live daemon checksum
+      stat:
+        path: "{{ live_daemon }}"
+        follow: yes
+        checksum_algorithm: sha256
+      register: live_daemon_stat
+
+    - name: Require the existing daemon before a paired switch
+      assert:
+        that:
+          - not target_daemon_stat.stat.exists or live_daemon_stat.stat.exists
+          - not target_daemon_stat.stat.exists or target_daemon_stat.stat.isreg | default(false)
+          - not target_daemon_stat.stat.exists or live_daemon_stat.stat.isreg | default(false)
+        fail_msg: "The staged release includes a daemon, but the live daemon is absent. Use the daemon installation workflow before switching."
+
+    - name: Validate live switch path types
+      shell: |
+        set -euo pipefail
+        for candidate in {{ live_so_link | quote }} {{ live_current_link | quote }} {{ live_daemon | quote }}; do
+          if [ -e "$candidate" ] && [ ! -f "$candidate" ] && [ ! -L "$candidate" ]; then
+            echo "Refusing to replace a directory or special file: $candidate" >&2
+            exit 1
+          fi
+        done
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Verify staged Richat build completion and checksums
+      shell: |
+        set -euo pipefail
+        cd {{ richat_release_dir | quote }}
+        test ! -e .build-incomplete || { echo "Build is incomplete" >&2; exit 1; }
+        test -s BUILD_INFO
+        test -s SHA256SUMS
+        for artifact in {{ richat_lib_name }} BUILD_INFO; do
+          awk -v artifact="$artifact" '$2 == artifact && length($1) == 64 {found=1} END {exit !found}' SHA256SUMS
+        done
+        if [ -e {{ richat_daemon_name | quote }} ]; then
+          awk -v artifact={{ richat_daemon_name | quote }} '$2 == artifact && length($1) == 64 {found=1} END {exit !found}' SHA256SUMS
+        fi
+        sha256sum --check --strict SHA256SUMS
+        interface=$(awk '$1 == "agave-geyser-plugin-intf:" {print $2}' BUILD_INFO)
+        [[ "$interface" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid Geyser interface metadata" >&2; exit 1; }
+        expected_agave={{ staged_richat_expected_agave | quote }}
+        expected_interface={{ staged_richat_expected_interface | quote }}
+        {% if 'agave' in richat_version_resolved %}
+        test -n "$expected_interface" || { echo "Invalid Agave release label" >&2; exit 1; }
+        {% endif %}
+        if [ -n "$expected_interface" ]; then
+          test "$interface" = "$expected_interface"
+        fi
+        if [[ "$interface" == 4.[34].* || "$interface" == 5.* || "$expected_agave" == 4.[34].* ]]; then
+          test -s {{ richat_daemon_name | quote }}
+          awk -v artifact={{ richat_daemon_name | quote }} '$2 == artifact && length($1) == 64 {found=1} END {exit !found}' SHA256SUMS
+          case "$expected_agave:$interface" in
+        {% for version, toolchain in staged_agave_toolchains.items() %}
+            {{ version }}:{{ staged_agave_geyser_interfaces[version] }}{% if version.startswith('4.3.') %}|:{{ staged_agave_geyser_interfaces[version] }}{% endif %}) expected_toolchain={{ toolchain | quote }} ;;
+        {% endfor %}
+            *) echo "Geyser patch has not been reviewed" >&2; exit 1 ;;
+          esac
+          awk -v version="$expected_toolchain" '$1 == "rustc:" && $2 == "rustc" && $3 == version {found=1} END {exit !found}' BUILD_INFO
+          if [ "$expected_agave" = 4.4.1 ]; then
+            awk '$1 == "agave_version:" && $2 == "v4.4.1" {found=1} END {exit !found}' BUILD_INFO
+            awk '$1 == "dirty:" && $2 == "no" {found=1} END {exit !found}' BUILD_INFO
+          fi
+          if [ "$interface" != 4.3.0 ]; then
+            awk -v label={{ richat_version_resolved | quote }} '$1 == "label:" && $2 == label {found=1} END {exit !found}' BUILD_INFO
+            awk '$1 == "audit-vulnerabilities:" && $2 == "0" {found=1} END {exit !found}' BUILD_INFO
+            protocol_versions=$(awk '$1 == "quinn-proto:" {print $2}' BUILD_INFO)
+            test -n "$protocol_versions"
+            IFS=, read -r -a versions <<< "$protocol_versions"
+            for protocol_version in "${versions[@]}"; do
+              [[ "$protocol_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid QUIC version" >&2; exit 1; }
+              oldest=$(printf '%s\n' {{ staged_quinn_proto_min_version | quote }} "$protocol_version" | sort -V | head -1)
+              test "$oldest" = {{ staged_quinn_proto_min_version | quote }}
+            done
+          fi
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Read release BUILD_INFO
+      become: no
+      shell: |
+        echo "== BUILD_INFO"
+        cat {{ richat_release_dir | quote }}/BUILD_INFO 2>/dev/null || echo "(no BUILD_INFO — compiler and CPU flags are not recorded)"
+      register: release_info
+      changed_when: false
+      failed_when: false
+
+    - name: Compute daemon switch flag
+      set_fact:
+        do_daemon: >-
+          {{ target_daemon_stat.stat.exists and
+             (target_daemon_stat.stat.checksum | default(''))
+             != (live_daemon_stat.stat.checksum | default('')) }}
+
+    - name: Read current live plugin target (full path)
+      become: no
+      shell: "readlink -f {{ live_so_link }} 2>/dev/null || echo '(no live link)'"
+      register: current_live_target
+      changed_when: false
+      failed_when: false
+
+    - name: Read current 'current' symlink target
+      become: no
+      shell: "readlink {{ live_current_link }} 2>/dev/null || echo '(no current link)'"
+      register: current_current_target
+      changed_when: false
+      failed_when: false
+
+    - name: Show switch plan
+      debug:
+        msg: |
+          ──────────────────────────────────────────────────────────────
+          RICHAT PLUGIN SWITCH PLAN  ({{ 'APPLY' if confirmed else 'DRY-RUN' }})
+          ──────────────────────────────────────────────────────────────
+          Host:                  {{ inventory_hostname }}
+          Currently loaded by validator (until restart):
+            {{ current_live_target.stdout }}
+          'current' link points to:
+            {{ current_current_target.stdout }}
+
+          Will repoint:
+            {{ live_so_link }}
+              -> {{ target_so }}
+            {{ live_current_link }}
+              -> {{ richat_release_dir }}
+
+          Daemon ({{ live_daemon }}, richat.service):
+          {% if not target_daemon_stat.stat.exists %}  release has no daemon binary — daemon NOT touched
+          {% elif do_daemon | bool %}  WILL replace (backup and rollback script saved before activation)
+          {% else %}  already identical to the release — NOT touched
+          {% endif %}
+          Release info:
+          {{ release_info.stdout | indent(2) }}
+
+          ⚠️ Validator is NOT restarted by this playbook. Geyser plugins
+             are only loaded at validator startup, so the swap takes
+             effect only after you run:
+               sudo systemctl restart solv.service
+
+    - name: End play (DRY-RUN — no changes will be made)
+      meta: end_play
+      when: not confirmed
+
+    # ── Apply phase ────────────────────────────────────────────────────
+    - name: Apply Richat switch with rollback protection
+      block:
+        - name: Allocate unique switch backup directory
+          tempfile:
+            state: directory
+            path: "{{ richat_install_root }}"
+            prefix: switch-backup-
+          register: richat_switch_backup
+
+        - name: Compute transaction paths
+          set_fact:
+            daemon_next: "{{ live_daemon }}.next.{{ richat_switch_backup.path | basename }}"
+            switch_recovery_ready: false
+
+        - name: Save original paths and rollback checksums
+          shell: |
+            set -euo pipefail
+            cd {{ richat_switch_backup.path | quote }}
+            snapshot_path() {
+              name="$1"
+              original="$2"
+              if [ -e "$original" ] || [ -L "$original" ]; then
+                cp -a -- "$original" "$name.original"
+                touch "$name.present"
+                if [ -L "$name.original" ]; then
+                  readlink -- "$name.original" > "$name.link"
+                fi
+              else
+                touch "$name.absent"
+              fi
+            }
+            snapshot_path plugin {{ live_so_link | quote }}
+            snapshot_path current {{ live_current_link | quote }}
+            {% if do_daemon | bool %}
+            snapshot_path daemon {{ live_daemon | quote }}
+            {% endif %}
+            find . -maxdepth 1 -type f ! -name SHA256SUMS -exec sha256sum '{}' + > SHA256SUMS
+            sha256sum --check --strict SHA256SUMS
+          args:
+            executable: /bin/bash
+
+        - name: Persist independent rollback script
+          copy:
+            dest: "{{ richat_switch_backup.path }}/rollback.sh"
+            mode: '0700'
+            content: |
+              #!/usr/bin/env bash
+              set -euo pipefail
+              cd {{ richat_switch_backup.path | quote }}
+              sha256sum --check --strict SHA256SUMS
+              validate_snapshot() {
+                name="$1"
+                if [ -f "$name.present" ]; then
+                  if [ -f "$name.link" ]; then
+                    test -L "$name.original"
+                    test "$(readlink -- "$name.original")" = "$(cat "$name.link")"
+                  else
+                    test -f "$name.original"
+                    test ! -L "$name.original"
+                  fi
+                else
+                  test -f "$name.absent"
+                fi
+              }
+              validate_snapshot plugin
+              validate_snapshot current
+              {% if do_daemon | bool %}
+              validate_snapshot daemon
+              {% endif %}
+              restore_path() {
+                name="$1"
+                destination="$2"
+                temporary="$destination.rollback.{{ richat_switch_backup.path | basename }}"
+                if [ -f "$name.present" ]; then
+                  if [ -L "$name.original" ]; then
+                    test "$(readlink -- "$name.original")" = "$(cat "$name.link")"
+                  fi
+                  rm -f -- "$temporary"
+                  if [ -L "$name.original" ]; then
+                    cp -a -- "$name.original" "$temporary"
+                  elif [ "$name.original" -ef "$destination" ]; then
+                    return
+                  else
+                    ln -- "$name.original" "$temporary" || cp -a -- "$name.original" "$temporary"
+                  fi
+                  mv -fT -- "$temporary" "$destination"
+                else
+                  test -f "$name.absent"
+                  rm -f -- "$destination"
+                fi
+              }
+              if [ -e SWITCH_STARTED ]; then
+                restore_path plugin {{ live_so_link | quote }}
+                restore_path current {{ live_current_link | quote }}
+                {% if do_daemon | bool %}
+                restore_path daemon {{ live_daemon | quote }}
+                {% endif %}
+              fi
+              rm -f -- {{ daemon_next | quote }}
+              touch ROLLBACK_COMPLETE
+              echo 'Original disk state restored; no service was restarted.'
+
+        - name: Validate rollback script before any live modification
+          shell: |
+            set -euo pipefail
+            cd {{ richat_switch_backup.path | quote }}
+            bash -n rollback.sh
+            sha256sum rollback.sh >> SHA256SUMS
+            sha256sum --check --strict SHA256SUMS
+          args:
+            executable: /bin/bash
+          changed_when: false
+
+        - name: Arm rollback protection
+          set_fact:
+            switch_recovery_ready: true
+
+        - name: Print persistent recovery command before activation
+          debug:
+            msg: "Recovery (no restart): sudo bash {{ richat_switch_backup.path }}/rollback.sh"
+
+        - name: Prepare daemon beside its live destination
+          shell: |
+            set -euo pipefail
+            install -m 0755 -o solv -g solv {{ (richat_release_dir ~ '/' ~ richat_daemon_name) | quote }} {{ daemon_next | quote }}
+            test "$(sha256sum {{ daemon_next | quote }} | cut -d' ' -f1)" = {{ target_daemon_stat.stat.checksum | quote }}
+          args:
+            executable: /bin/bash
+          when: do_daemon | bool
+
+        - name: Mark start of live modification
+          command:
+            argv:
+              - touch
+              - "{{ richat_switch_backup.path }}/SWITCH_STARTED"
+
+        - name: Repoint live .so symlink to new release
+          become_user: solv
+          file:
+            src: "{{ target_so }}"
+            dest: "{{ live_so_link }}"
+            state: link
+            force: yes
+
+        - name: Repoint 'current' symlink to new release dir
+          become_user: solv
+          file:
+            src: "{{ richat_release_dir }}"
+            dest: "{{ live_current_link }}"
+            state: link
+            force: yes
+
+        - name: Activate prepared daemon by atomic rename
+          command:
+            argv:
+              - mv
+              - -fT
+              - --
+              - "{{ daemon_next }}"
+              - "{{ live_daemon }}"
+          when: do_daemon | bool
+
+        - name: Verify new live target and daemon
+          shell: |
+            set -euo pipefail
+            test "$(readlink -f {{ live_so_link | quote }})" = "$(readlink -f {{ target_so | quote }})"
+            test "$(readlink -f {{ live_current_link | quote }})" = "$(readlink -f {{ richat_release_dir | quote }})"
+            {% if do_daemon | bool %}
+            test "$(sha256sum {{ live_daemon | quote }} | cut -d' ' -f1)" = {{ target_daemon_stat.stat.checksum | quote }}
+            {% endif %}
+            touch {{ richat_switch_backup.path | quote }}/SWITCH_COMPLETE
+            readlink -f {{ live_so_link | quote }}
+          args:
+            executable: /bin/bash
+          register: new_live_target
+          changed_when: false
+
+      rescue:
+        - name: Restore original Richat disk state on failure
+          command:
+            argv:
+              - /bin/bash
+              - "{{ richat_switch_backup.path }}/rollback.sh"
+          when: switch_recovery_ready | default(false) | bool
+          register: richat_recovery
+          failed_when: false
+
+        - name: Report failed switch and recovery status
+          fail:
+            msg: >-
+              Richat switch failed: {{ ansible_failed_result.msg | default('unknown failure') }}.
+              {% if switch_recovery_ready | default(false) | bool %}
+              Recovery rc={{ richat_recovery.rc | default('unknown') }}; manual recovery:
+              sudo bash {{ richat_switch_backup.path }}/rollback.sh.
+              {% else %}
+              No live modification was started; recovery was not armed.
+              {% endif %}
+              No service was restarted. Do not restart until the matching Agave/plugin/daemon set is restored.
+
+      always:
+        - name: Remove leftover prepared daemon
+          file:
+            path: "{{ daemon_next }}"
+            state: absent
+          when: daemon_next is defined
+
+    - name: Print post-switch summary
+      debug:
+        msg: |
+          ──────────────────────────────────────────────────────────────
+          ✅ RICHAT SYMLINKS UPDATED
+          ──────────────────────────────────────────────────────────────
+          Host:           {{ inventory_hostname }}
+          Was pointing at: {{ current_live_target.stdout }}
+          Now points at:   {{ new_live_target.stdout }}
+
+          Daemon: {{ 'replaced' if (do_daemon | bool) else 'not touched' }}
+          Backup and recovery: {{ richat_switch_backup.path }}
+
+          ⚠️ NOTHING restarted; the OLD plugin/daemon are still running.
+          {% if do_daemon | bool %}  ssh {{ inventory_hostname }} 'sudo systemctl restart richat.service'   # daemon FIRST
+          {% endif %}  ssh {{ inventory_hostname }} 'sudo systemctl restart solv.service'     # plugin
+            ssh {{ inventory_hostname }} 'sudo journalctl -u solv.service -f'
+
+          To roll back this swap (before restart, or after):
+            ssh {{ inventory_hostname }} 'sudo bash {{ richat_switch_backup.path }}/rollback.sh'
+          Restore the matching Agave backup before restarting solv.service.
+          Restart the restored validator/plugin first, then the old daemon, so
+          the old daemon never consumes data from the newer plugin.
+            ssh {{ inventory_hostname }} 'sudo systemctl restart solv.service'
+          {% if do_daemon | bool %}  ssh {{ inventory_hostname }} 'sudo systemctl restart richat.service'
+          {% endif %}
+          ──────────────────────────────────────────────────────────────

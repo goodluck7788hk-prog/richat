@@ -1,12 +1,17 @@
 use {
     super::{RewardWrapper, bytes_encode, bytes_encoded_len},
-    agave_geyser_plugin_interface::geyser_plugin_interface::ReplicaTransactionInfoV3,
+    agave_geyser_plugin_interface::{
+        geyser_plugin_interface::ReplicaTransactionInfoV4,
+        transaction_status_meta::{
+            InnerInstruction, InnerInstructions, TransactionReturnData, TransactionStatusMeta,
+            TransactionTokenBalance, UiTokenAmount,
+        },
+    },
     prost::{
         DecodeError, Message,
         bytes::{Buf, BufMut},
         encoding::{self, DecodeContext, WireType, encoded_len_varint, key_len},
     },
-    solana_account_decoder::parse_token::UiTokenAmount,
     solana_clock::{BankId, Slot},
     solana_message::{
         MessageHeader, VersionedMessage, compiled_instruction::CompiledInstruction,
@@ -15,25 +20,21 @@ use {
     solana_pubkey::{PUBKEY_BYTES, Pubkey},
     solana_signature::{SIGNATURE_BYTES, Signature},
     solana_transaction::versioned::VersionedTransaction,
-    solana_transaction_context::transaction::TransactionReturnData,
     solana_transaction_error::TransactionError,
-    solana_transaction_status::{
-        InnerInstruction, InnerInstructions, TransactionStatusMeta, TransactionTokenBalance,
-    },
     std::{cell::RefCell, marker::PhantomData, ops::Deref},
 };
 
 #[derive(Debug)]
 pub struct Transaction<'a> {
     slot: Slot,
-    transaction: &'a ReplicaTransactionInfoV3<'a>,
+    transaction: &'a ReplicaTransactionInfoV4<'a>,
     bank_id: BankId,
 }
 
 impl<'a> Transaction<'a> {
     pub const fn new(
         slot: Slot,
-        transaction: &'a ReplicaTransactionInfoV3<'a>,
+        transaction: &'a ReplicaTransactionInfoV4<'a>,
         bank_id: BankId,
     ) -> Self {
         Self {
@@ -90,10 +91,10 @@ impl Message for Transaction<'_> {
 }
 
 #[derive(Debug)]
-struct ReplicaWrapper<'a>(&'a ReplicaTransactionInfoV3<'a>);
+struct ReplicaWrapper<'a>(&'a ReplicaTransactionInfoV4<'a>);
 
 impl<'a> Deref for ReplicaWrapper<'a> {
-    type Target = ReplicaTransactionInfoV3<'a>;
+    type Target = ReplicaTransactionInfoV4<'a>;
 
     fn deref(&self) -> &Self::Target {
         self.0
@@ -489,6 +490,19 @@ const fn pubkeys_encoded_len(tag: u32, pubkeys: &[Pubkey]) -> usize {
     (key_len(tag) + encoded_len_varint(PUBKEY_BYTES as u64) + PUBKEY_BYTES) * pubkeys.len()
 }
 
+fn strs_encode(tag: u32, values: &[&str], buf: &mut impl BufMut) {
+    for value in values {
+        bytes_encode(tag, value.as_bytes(), buf);
+    }
+}
+
+fn strs_encoded_len(tag: u32, values: &[&str]) -> usize {
+    values
+        .iter()
+        .map(|value| bytes_encoded_len(tag, value.as_bytes()))
+        .sum()
+}
+
 fn versioned_encode(tag: u32, versioned: bool, buf: &mut impl BufMut) {
     if versioned {
         encoding::bool::encode(tag, &versioned, buf)
@@ -572,10 +586,10 @@ impl Message for MessageAddressTableLookupWrapper<'_> {
 }
 
 #[derive(Debug)]
-struct TransactionStatusMetaWrapper<'a>(&'a TransactionStatusMeta);
+struct TransactionStatusMetaWrapper<'a>(&'a TransactionStatusMeta<'a>);
 
-impl Deref for TransactionStatusMetaWrapper<'_> {
-    type Target = TransactionStatusMeta;
+impl<'a> Deref for TransactionStatusMetaWrapper<'a> {
+    type Target = TransactionStatusMeta<'a>;
 
     fn deref(&self) -> &Self::Target {
         self.0
@@ -587,39 +601,39 @@ impl Message for TransactionStatusMetaWrapper<'_> {
     where
         Self: Sized,
     {
-        if let Err(err) = &self.status {
+        if let Err(err) = self.status {
             encoding::message::encode(1, &TransactionErrorWrapper(err), buf);
         }
         if self.fee != 0 {
             encoding::uint64::encode(2, &self.fee, buf);
         }
-        encoding::uint64::encode_packed(3, &self.pre_balances, buf);
-        encoding::uint64::encode_packed(4, &self.post_balances, buf);
-        if let Some(inner_instructions) = &self.inner_instructions {
+        encoding::uint64::encode_packed(3, self.pre_balances, buf);
+        encoding::uint64::encode_packed(4, self.post_balances, buf);
+        if let Some(inner_instructions) = self.inner_instructions {
             encoding::message::encode_repeated(
                 5,
                 InnerInstructionsWrapper::new(inner_instructions),
                 buf,
             );
         }
-        if let Some(log_messages) = &self.log_messages {
-            encoding::string::encode_repeated(6, log_messages, buf);
+        if let Some(log_messages) = self.log_messages {
+            strs_encode(6, log_messages, buf);
         }
-        if let Some(pre_token_balances) = &self.pre_token_balances {
+        if let Some(pre_token_balances) = self.pre_token_balances {
             encoding::message::encode_repeated(
                 7,
                 TransactionTokenBalanceWrapper::new(pre_token_balances),
                 buf,
             );
         }
-        if let Some(post_token_balances) = &self.post_token_balances {
+        if let Some(post_token_balances) = self.post_token_balances {
             encoding::message::encode_repeated(
                 8,
                 TransactionTokenBalanceWrapper::new(post_token_balances),
                 buf,
             );
         }
-        if let Some(rewards) = &self.rewards {
+        if let Some(rewards) = self.rewards {
             encoding::message::encode_repeated(9, RewardWrapper::new(rewards), buf);
         }
         if self.inner_instructions.is_none() {
@@ -645,45 +659,36 @@ impl Message for TransactionStatusMetaWrapper<'_> {
     }
 
     fn encoded_len(&self) -> usize {
-        self.status.as_ref().err().map_or(0, |error| {
+        self.status.err().map_or(0, |error| {
             encoding::message::encoded_len(1, &TransactionErrorWrapper(error))
         }) + if self.fee != 0 {
             encoding::uint64::encoded_len(2, &self.fee)
         } else {
             0
-        } + encoding::uint64::encoded_len_packed(3, &self.pre_balances)
-            + encoding::uint64::encoded_len_packed(4, &self.post_balances)
-            + self
-                .inner_instructions
-                .as_ref()
-                .map_or(0, |inner_instructions| {
-                    encoding::message::encoded_len_repeated(
-                        5,
-                        InnerInstructionsWrapper::new(inner_instructions),
-                    )
-                })
-            + self.log_messages.as_ref().map_or(0, |log_messages| {
-                encoding::string::encoded_len_repeated(6, log_messages)
+        } + encoding::uint64::encoded_len_packed(3, self.pre_balances)
+            + encoding::uint64::encoded_len_packed(4, self.post_balances)
+            + self.inner_instructions.map_or(0, |inner_instructions| {
+                encoding::message::encoded_len_repeated(
+                    5,
+                    InnerInstructionsWrapper::new(inner_instructions),
+                )
             })
             + self
-                .pre_token_balances
-                .as_ref()
-                .map_or(0, |pre_token_balances| {
-                    encoding::message::encoded_len_repeated(
-                        7,
-                        TransactionTokenBalanceWrapper::new(pre_token_balances),
-                    )
-                })
-            + self
-                .post_token_balances
-                .as_ref()
-                .map_or(0, |post_token_balances| {
-                    encoding::message::encoded_len_repeated(
-                        8,
-                        TransactionTokenBalanceWrapper::new(post_token_balances),
-                    )
-                })
-            + self.rewards.as_ref().map_or(0, |rewards| {
+                .log_messages
+                .map_or(0, |log_messages| strs_encoded_len(6, log_messages))
+            + self.pre_token_balances.map_or(0, |pre_token_balances| {
+                encoding::message::encoded_len_repeated(
+                    7,
+                    TransactionTokenBalanceWrapper::new(pre_token_balances),
+                )
+            })
+            + self.post_token_balances.map_or(0, |post_token_balances| {
+                encoding::message::encoded_len_repeated(
+                    8,
+                    TransactionTokenBalanceWrapper::new(post_token_balances),
+                )
+            })
+            + self.rewards.map_or(0, |rewards| {
                 encoding::message::encoded_len_repeated(9, RewardWrapper::new(rewards))
             })
             + if self.inner_instructions.is_none() {
@@ -792,10 +797,10 @@ impl Message for TransactionErrorWrapper<'_> {
 
 #[repr(transparent)]
 #[derive(Debug)]
-struct InnerInstructionsWrapper<'a>(InnerInstructions, PhantomData<&'a ()>);
+struct InnerInstructionsWrapper<'a>(InnerInstructions<'a>);
 
-impl InnerInstructionsWrapper<'_> {
-    const fn new(inner_instructions: &[InnerInstructions]) -> &[Self] {
+impl<'a> InnerInstructionsWrapper<'a> {
+    const fn new<'b>(inner_instructions: &'b [InnerInstructions<'a>]) -> &'b [Self] {
         // SAFETY: the compiler guarantees that
         // `align_of::<InnerInstructionsWrapper>() == align_of::<InnerInstructions>()`,
         // `size_of::<InnerInstructionsWrapper>() == size_of::<InnerInstructions>()`,
@@ -804,8 +809,8 @@ impl InnerInstructionsWrapper<'_> {
     }
 }
 
-impl Deref for InnerInstructionsWrapper<'_> {
-    type Target = InnerInstructions;
+impl<'a> Deref for InnerInstructionsWrapper<'a> {
+    type Target = InnerInstructions<'a>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -822,11 +827,7 @@ impl Message for InnerInstructionsWrapper<'_> {
         if index != 0 {
             encoding::uint32::encode(1, &index, buf)
         }
-        encoding::message::encode_repeated(
-            2,
-            InnerInstructionWrapper::new(&self.instructions),
-            buf,
-        );
+        encoding::message::encode_repeated(2, InnerInstructionWrapper::new(self.instructions), buf);
     }
 
     fn encoded_len(&self) -> usize {
@@ -838,7 +839,7 @@ impl Message for InnerInstructionsWrapper<'_> {
             0
         }) + encoding::message::encoded_len_repeated(
             2,
-            InnerInstructionWrapper::new(&self.instructions),
+            InnerInstructionWrapper::new(self.instructions),
         )
     }
 
@@ -862,10 +863,10 @@ impl Message for InnerInstructionsWrapper<'_> {
 
 #[repr(transparent)]
 #[derive(Debug)]
-struct InnerInstructionWrapper<'a>(InnerInstruction, PhantomData<&'a ()>);
+struct InnerInstructionWrapper<'a>(InnerInstruction<'a>);
 
-impl InnerInstructionWrapper<'_> {
-    const fn new(inner_instructions: &[InnerInstruction]) -> &[Self] {
+impl<'a> InnerInstructionWrapper<'a> {
+    const fn new<'b>(inner_instructions: &'b [InnerInstruction<'a>]) -> &'b [Self] {
         // SAFETY: the compiler guarantees that
         // `align_of::<InnerInstructionWrapper>() == align_of::<InnerInstruction>()`,
         // `size_of::<InnerInstructionWrapper>() == size_of::<InnerInstruction>()`,
@@ -874,8 +875,8 @@ impl InnerInstructionWrapper<'_> {
     }
 }
 
-impl Deref for InnerInstructionWrapper<'_> {
-    type Target = InnerInstruction;
+impl<'a> Deref for InnerInstructionWrapper<'a> {
+    type Target = InnerInstruction<'a>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -1018,10 +1019,10 @@ impl Message for CompiledInstructionWrapper<'_> {
 
 #[repr(transparent)]
 #[derive(Debug)]
-struct TransactionTokenBalanceWrapper<'a>(TransactionTokenBalance, PhantomData<&'a ()>);
+struct TransactionTokenBalanceWrapper<'a>(TransactionTokenBalance<'a>);
 
-impl TransactionTokenBalanceWrapper<'_> {
-    const fn new(transaction_token_balances: &[TransactionTokenBalance]) -> &[Self] {
+impl<'a> TransactionTokenBalanceWrapper<'a> {
+    const fn new<'b>(transaction_token_balances: &'b [TransactionTokenBalance<'a>]) -> &'b [Self] {
         // SAFETY: the compiler guarantees that
         // `align_of::<TransactionTokenBalanceWrapper>() == align_of::<TransactionTokenBalance>()`,
         // `size_of::<TransactionTokenBalanceWrapper>() == size_of::<TransactionTokenBalance>()`,
@@ -1030,8 +1031,8 @@ impl TransactionTokenBalanceWrapper<'_> {
     }
 }
 
-impl Deref for TransactionTokenBalanceWrapper<'_> {
-    type Target = TransactionTokenBalance;
+impl<'a> Deref for TransactionTokenBalanceWrapper<'a> {
+    type Target = TransactionTokenBalance<'a>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -1049,14 +1050,14 @@ impl Message for TransactionTokenBalanceWrapper<'_> {
             encoding::uint32::encode(1, &account_index, buf)
         }
         if !self.mint.is_empty() {
-            encoding::string::encode(2, &self.mint, buf)
+            bytes_encode(2, self.mint.as_bytes(), buf)
         }
         encoding::message::encode(3, &UiTokenAmountWrapper(&self.ui_token_amount), buf);
         if !self.owner.is_empty() {
-            encoding::string::encode(4, &self.owner, buf)
+            bytes_encode(4, self.owner.as_bytes(), buf)
         }
         if !self.program_id.is_empty() {
-            encoding::string::encode(5, &self.program_id, buf)
+            bytes_encode(5, self.program_id.as_bytes(), buf)
         }
     }
 
@@ -1068,17 +1069,17 @@ impl Message for TransactionTokenBalanceWrapper<'_> {
         } else {
             0
         }) + if !self.mint.is_empty() {
-            encoding::string::encoded_len(2, &self.mint)
+            bytes_encoded_len(2, self.mint.as_bytes())
         } else {
             0
         } + encoding::message::encoded_len(3, &UiTokenAmountWrapper(&self.ui_token_amount))
             + if !self.owner.is_empty() {
-                encoding::string::encoded_len(4, &self.owner)
+                bytes_encoded_len(4, self.owner.as_bytes())
             } else {
                 0
             }
             + if !self.program_id.is_empty() {
-                encoding::string::encoded_len(5, &self.program_id)
+                bytes_encoded_len(5, self.program_id.as_bytes())
             } else {
                 0
             }
@@ -1103,10 +1104,10 @@ impl Message for TransactionTokenBalanceWrapper<'_> {
 }
 
 #[derive(Debug)]
-struct UiTokenAmountWrapper<'a>(&'a UiTokenAmount);
+struct UiTokenAmountWrapper<'a>(&'a UiTokenAmount<'a>);
 
-impl Deref for UiTokenAmountWrapper<'_> {
-    type Target = UiTokenAmount;
+impl<'a> Deref for UiTokenAmountWrapper<'a> {
+    type Target = UiTokenAmount<'a>;
 
     fn deref(&self) -> &Self::Target {
         self.0
@@ -1128,10 +1129,10 @@ impl Message for UiTokenAmountWrapper<'_> {
             encoding::uint32::encode(2, &decimals, buf)
         }
         if !self.amount.is_empty() {
-            encoding::string::encode(3, &self.amount, buf)
+            bytes_encode(3, self.amount.as_bytes(), buf)
         }
         if !self.ui_amount_string.is_empty() {
-            encoding::string::encode(4, &self.ui_amount_string, buf)
+            bytes_encode(4, self.ui_amount_string.as_bytes(), buf)
         }
     }
 
@@ -1148,11 +1149,11 @@ impl Message for UiTokenAmountWrapper<'_> {
         } else {
             0
         } + if !self.amount.is_empty() {
-            encoding::string::encoded_len(3, &self.amount)
+            bytes_encoded_len(3, self.amount.as_bytes())
         } else {
             0
         } + if !self.ui_amount_string.is_empty() {
-            encoding::string::encoded_len(4, &self.ui_amount_string)
+            bytes_encoded_len(4, self.ui_amount_string.as_bytes())
         } else {
             0
         }
@@ -1177,10 +1178,10 @@ impl Message for UiTokenAmountWrapper<'_> {
 }
 
 #[derive(Debug)]
-struct TransactionReturnDataWrapper<'a>(&'a TransactionReturnData);
+struct TransactionReturnDataWrapper<'a>(&'a TransactionReturnData<'a>);
 
-impl Deref for TransactionReturnDataWrapper<'_> {
-    type Target = TransactionReturnData;
+impl<'a> Deref for TransactionReturnDataWrapper<'a> {
+    type Target = TransactionReturnData<'a>;
 
     fn deref(&self) -> &Self::Target {
         self.0
@@ -1194,14 +1195,14 @@ impl Message for TransactionReturnDataWrapper<'_> {
     {
         bytes_encode(1, self.program_id.as_ref(), buf);
         if !self.data.is_empty() {
-            bytes_encode(2, &self.data, buf)
+            bytes_encode(2, self.data, buf)
         }
     }
 
     fn encoded_len(&self) -> usize {
         bytes_encoded_len(1, self.program_id.as_ref())
             + if !self.data.is_empty() {
-                bytes_encoded_len(2, &self.data)
+                bytes_encoded_len(2, self.data)
             } else {
                 0
             }

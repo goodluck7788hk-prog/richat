@@ -118,15 +118,17 @@
           {{ richat_local_src }} has uncommitted changes ({{ src_facts.describe }}).
           Commit first so the artifact maps to a commit, or pass -e allow_dirty=yes.
 
-    - name: Validate source toolchain and v4.3 dependency pairing
+    - name: Validate source toolchain and reviewed Agave dependency pairing
       assert:
         that:
           - src_facts.toolchain is match('^[0-9]+\.[0-9]+\.[0-9]+$')
           - src_facts.geyser_interface is match('^[0-9]+[.][0-9]+[.][0-9]+$')
           - "'agave' not in richat_version_resolved or staged_richat_expected_agave | length > 0"
-          - staged_richat_expected_agave | length == 0 or staged_richat_expected_agave == src_facts.geyser_interface
-          - not src_facts.geyser_interface.startswith('4.3.') or src_facts.geyser_interface in staged_agave_toolchains
-          - not src_facts.geyser_interface.startswith('4.3.') or src_facts.toolchain == staged_agave_toolchains.get(src_facts.geyser_interface, '')
+          - staged_richat_expected_agave | length == 0 or staged_richat_expected_interface == src_facts.geyser_interface
+          - not staged_richat_expected_agave is match('^4[.][34][.]') or staged_richat_expected_agave in staged_agave_toolchains
+          - not src_facts.geyser_interface is match('^(4[.][34]|5)[.]') or src_facts.geyser_interface in staged_agave_geyser_interfaces.values()
+          - not src_facts.geyser_interface.startswith('5.') or staged_richat_expected_agave == '4.4.1'
+          - src_facts.geyser_interface not in staged_agave_geyser_interfaces.values() or src_facts.toolchain == staged_agave_toolchains.get(staged_richat_expected_agave or src_facts.geyser_interface, '')
         fail_msg: "Release label, Geyser dependency and pinned Rust toolchain do not match."
 
     - name: Validate QUIC dependency safety
@@ -328,6 +330,13 @@
       until: toolchain_warmup.rc == 0
       changed_when: false
 
+    - name: Validate build concurrency and optional CPU affinity
+      assert:
+        that:
+          - (richat_build_jobs | default(2) | string) is match('^[1-9][0-9]*$')
+          - (richat_build_cpus | default('')) is match('^([0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*)?$')
+        fail_msg: 'Build jobs must be positive and CPU affinity must be an optional Linux CPU list.'
+
     - name: Build richat-plugin-agave + richat daemon (cargo build --release, native)
       become_user: solv
       shell: |
@@ -336,13 +345,18 @@
           source "$HOME/.cargo/env"
         fi
         cd {{ richat_src_dir | quote }}
-        cargo build --locked --release -p richat-plugin-agave --features rustls-install-default-provider
-        cargo build --locked --release -p richat
+        build_prefix=(nice -n 10)
+        {% if richat_build_cpus | default('') | length > 0 %}
+        build_prefix=(taskset -c {{ richat_build_cpus | quote }} "${build_prefix[@]}")
+        {% endif %}
+        "${build_prefix[@]}" cargo build --locked --release -p richat-plugin-agave --features rustls-install-default-provider
+        "${build_prefix[@]}" cargo build --locked --release -p richat
       args:
         executable: /bin/bash
       environment:
         PATH: "/home/solv/.cargo/bin:{{ ansible_env.PATH }}"
         RUSTFLAGS: "{{ richat_rustflags }}"
+        CARGO_BUILD_JOBS: "{{ richat_build_jobs | default(2) }}"
       register: build_result
 
     - name: Verify built artifacts exist
@@ -388,6 +402,7 @@
         {
           echo "built_at:                 $(date -Iseconds)"
           echo "label:                    {{ richat_version_resolved }}"
+          echo "agave_version:            v{{ staged_richat_expected_agave or src_facts.geyser_interface }}"
           echo "source:                   {{ richat_local_src }} ({{ src_facts.branch }})"
           echo "git_commit:               {{ src_facts.commit }}"
           echo "git_describe:             {{ src_facts.describe }}"
@@ -395,6 +410,10 @@
           echo "lock_sha256:              {{ src_facts.lock_sha256 }}"
           echo "rustc:                    $(rustc --version)"
           echo "RUSTFLAGS:                {{ richat_rustflags }}"
+          echo "build_jobs:               {{ richat_build_jobs | default(2) }}"
+          echo "build_cpus:               {{ richat_build_cpus | default('unrestricted', true) }}"
+          echo "build_nice:               10"
+          echo "build_target_dir:         {{ richat_src_dir }}/target"
           echo "native_cpu:               $(rustc --print target-cpus | sed -n 's/.*(currently \(.*\))\./\1/p')"
           echo "agave-geyser-plugin-intf: $(lock agave-geyser-plugin-interface)"
           echo "yellowstone-grpc-proto:   $(lock yellowstone-grpc-proto)"

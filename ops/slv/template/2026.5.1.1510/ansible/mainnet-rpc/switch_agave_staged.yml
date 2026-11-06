@@ -1,0 +1,330 @@
+---
+# Switch active_release symlinks (bin/ + lib/) to a previously staged Agave build.
+#
+# Pre-conditions:
+#   - The target version was built via build_agave_staged.yml first
+#     (binaries exist under /home/solv/agave-staging/v<version>/src/target/release).
+#
+# Behavior:
+#   - Backs up active_release/bin (and active_release/lib if link_libs=yes) to
+#     /home/solv/active_release.bak.<timestamp>
+#   - Replaces symlinks under active_release/bin to staged binaries
+#     (agave-*, solana, solana-*; excludes .d/.rlib/.so)
+#   - With -e link_libs=yes, also replaces symlinks under active_release/lib to
+#     target/release/deps/lib*.so (single batched shell, not Ansible loop).
+#     Default is OFF, matching mainnet-rpc/install_agave.yml.
+#   - Does NOT restart the validator
+#   - Does NOT modify /home/solv/.profile
+#   - Does NOT update versions.yml
+#
+# Usage:
+#   # Dry-run (default — only prints the plan, no changes):
+#   ansible-playbook -i <inv> mainnet-rpc/switch_agave_staged.yml \
+#     --limit <host> -e agave_version=3.1.14
+#
+#   # Apply (must explicitly confirm):
+#   ansible-playbook -i <inv> mainnet-rpc/switch_agave_staged.yml \
+#     --limit <host> -e agave_version=3.1.14 -e confirm=yes
+#
+#   # Apply + also link target/release/deps/lib*.so (voting-validator style):
+#   ansible-playbook -i <inv> mainnet-rpc/switch_agave_staged.yml \
+#     --limit <host> -e agave_version=3.1.14 -e confirm=yes -e link_libs=yes
+- name: Switch active Agave to staged build
+  hosts: all
+  become: true
+  gather_facts: yes
+  vars_files:
+    - ~/.slv/versions.yml
+    - '{{ playbook_dir }}/staged_compatibility.yml'
+  vars:
+    staging_root:   '/home/solv/agave-staging'
+    active_release: '/home/solv/.local/share/solana/install/active_release'
+
+  tasks:
+    - name: Resolve agave version (override with -e agave_version=)
+      set_fact:
+        agave_version_resolved: "v{{ agave_version | default(mainnet_rpcs.version_agave | default('', true), true) }}"
+
+    - name: Ensure agave version is resolved
+      assert:
+        that:
+          - agave_version_resolved is match('^v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$')
+          - not agave_version_resolved is match('^v4[.][34][.]') or agave_version_resolved[1:] in staged_agave_toolchains
+        fail_msg: "agave_version must be provided (via -e agave_version= or mainnet_rpcs.version_agave in ~/.slv/versions.yml)"
+
+    # Detect which staging layout we're dealing with:
+    #   - cargo-install-all.sh layout (preferred):  <src>/bin/agave-validator
+    #     (anza canonical install dir; collects dev-bins + perf-libs too)
+    #   - plain `cargo build --release` layout:    <src>/target/release/agave-validator
+    #     (older legacy; missing dev-bins on v4.0.0+ and missing perf-libs)
+    - name: Detect staging layout (bin/ vs target/release/)
+      stat:
+        path: "{{ staging_root }}/{{ agave_version_resolved }}/src/bin/agave-validator"
+      register: bin_layout_stat
+
+    - name: Compute paths and flags
+      set_fact:
+        bin_src: >-
+          {{ (staging_root + '/' + agave_version_resolved + '/src/bin')
+             if bin_layout_stat.stat.exists
+             else (staging_root + '/' + agave_version_resolved + '/src/target/release') }}
+        deps_src:   "{{ staging_root }}/{{ agave_version_resolved }}/src/target/release/deps"
+        active_bin: "{{ active_release }}/bin"
+        active_lib: "{{ active_release }}/lib"
+        backup_dir: "/home/solv/active_release.bak.{{ ansible_date_time.iso8601_basic_short }}"
+        confirmed:  "{{ (confirm | default('no')) == 'yes' }}"
+        layout:     "{{ 'cargo-install-all.sh (bin/)' if bin_layout_stat.stat.exists else 'cargo build (target/release/)' }}"
+        # Link target/release/deps/lib*.so into active_release/lib?
+        # Default: no — mainnet-rpc/install_agave.yml never linked these.
+        # Set -e link_libs=yes to opt in (matches cmn/build_agave.yml).
+        do_link_libs: "{{ ((link_libs | default('no')) | string | lower) in ['yes','true','1'] }}"
+
+    # ── Pre-flight checks ──────────────────────────────────────────────
+    - name: Verify staged agave-validator exists
+      stat:
+        path: "{{ bin_src }}/agave-validator"
+      register: staged_bin_stat
+
+    - name: Fail if no staged build is present
+      assert:
+        that:
+          - staged_bin_stat.stat.exists
+        fail_msg: |
+          No staged build found at {{ bin_src }}/agave-validator.
+          Run: ~/.slv/scripts/build-agave-staged.sh {{ inventory_hostname }} {{ agave_version_resolved | regex_replace('^v','') }}
+
+    - name: Verify staged Agave build completion and checksums
+      shell: |
+        set -euo pipefail
+        cd {{ (staging_root ~ '/' ~ agave_version_resolved) | quote }}
+        test ! -e .build-incomplete || { echo "Build is incomplete" >&2; exit 1; }
+        if [[ {{ agave_version_resolved | quote }} == v4.[34].* ]] || [ -e SHA256SUMS ]; then
+          test -s BUILD_INFO
+          test -s SHA256SUMS
+          grep -Eq '^[a-f0-9]{64} [ *]src/bin/agave-validator$' SHA256SUMS
+          grep -Eq '^[a-f0-9]{64} [ *]BUILD_INFO$' SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          release_root={{ (staging_root ~ '/' ~ agave_version_resolved) | quote }}
+          binary_root={{ bin_src | quote }}
+          for artifact in "$binary_root"/agave-* "$binary_root"/solana "$binary_root"/solana-*; do
+            [ -f "$artifact" ] || continue
+            case "$artifact" in *.d|*.rlib|*.so) continue;; esac
+            artifact=${artifact#"$release_root"/}
+            awk -v artifact="$artifact" '$2 == artifact && length($1) == 64 {found=1} END {exit !found}' SHA256SUMS
+          done
+          if [[ {{ agave_version_resolved | quote }} == v4.[34].* ]]; then
+            expected_toolchain={{ staged_agave_toolchains.get(agave_version_resolved[1:], '') | quote }}
+            test -n "$expected_toolchain" || { echo "Agave patch has not been reviewed" >&2; exit 1; }
+            awk -v version={{ agave_version_resolved | quote }} '$1 == "agave_version:" && $2 == version {found=1} END {exit !found}' BUILD_INFO
+            awk -v version="$expected_toolchain" '$1 == "rustc:" && $2 == "rustc" && $3 == version {found=1} END {exit !found}' BUILD_INFO
+        {% if agave_version_resolved[1:] in staged_agave_commits %}
+            awk -v commit={{ staged_agave_commits[agave_version_resolved[1:]] | quote }} '$1 == "git_commit:" && $2 == commit {found=1} END {exit !found}' BUILD_INFO
+            awk -v interface={{ staged_agave_geyser_interfaces[agave_version_resolved[1:]] | quote }} '$1 == "geyser_interface:" && $2 == interface {found=1} END {exit !found}' BUILD_INFO
+        {% endif %}
+          fi
+          if [ {{ (do_link_libs | default(false) | bool) | ternary('yes', 'no') | quote }} = yes ]; then
+            for library in src/target/release/deps/lib*.so; do
+              [ -f "$library" ] || continue
+              awk -v artifact="$library" '$2 == artifact && length($1) == 64 {found=1} END {exit !found}' SHA256SUMS
+            done
+          fi
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Read staged binary version
+      become: no
+      shell: "timeout 15 {{ bin_src | quote }}/agave-validator --version"
+      register: staged_ver
+      changed_when: false
+
+    - name: Read current active binary version (if any)
+      become: no
+      shell: "timeout 15 {{ active_bin | quote }}/agave-validator --version 2>/dev/null || echo '(no active binary)'"
+      register: active_ver
+      changed_when: false
+      failed_when: false
+
+    - name: Verify staged version matches requested version
+      assert:
+        that:
+          - staged_ver.stdout.split() | length >= 2
+          - staged_ver.stdout.split()[0] == 'agave-validator'
+          - staged_ver.stdout.split()[1] == agave_version_resolved[1:]
+        fail_msg: "Requested {{ agave_version_resolved }}, but staged binary reports {{ staged_ver.stdout }}"
+
+    # Written by build_agave_staged.yml since 2026-09-29 (absent on older builds).
+    - name: Read staged BUILD_INFO (compile flags / rustc / target CPU)
+      become: no
+      shell: "cat {{ staging_root }}/{{ agave_version_resolved }}/BUILD_INFO 2>/dev/null || echo '(no BUILD_INFO — compiler and CPU flags are not recorded)'"
+      register: staged_build_info
+      changed_when: false
+      failed_when: false
+
+    - name: Find staged binaries to symlink
+      find:
+        paths: "{{ bin_src }}"
+        recurse: no
+        file_type: file
+        patterns:
+          - 'agave-*'
+          - 'solana'
+          - 'solana-*'
+      register: staged_bins
+
+    - name: Filter staged binaries (exclude .d/.rlib/.so)
+      set_fact:
+        binary_paths: >-
+          {{ staged_bins.files
+             | map(attribute='path')
+             | reject('search', '\.(d|rlib|so)$')
+             | list }}
+
+    - name: Count staged shared libraries (only if link_libs=yes)
+      shell: 'ls -1 {{ deps_src }}/lib*.so 2>/dev/null | wc -l'
+      register: staged_libs_count_raw
+      changed_when: false
+      when: do_link_libs
+
+    - name: Show switch plan
+      debug:
+        msg: |
+          ──────────────────────────────────────────────────────────────
+          SWITCH PLAN  ({{ 'APPLY' if confirmed else 'DRY-RUN' }})
+          ──────────────────────────────────────────────────────────────
+          Host:           {{ inventory_hostname }}
+          Active now:     {{ active_ver.stdout }}
+          Will switch to: {{ staged_ver.stdout }}
+
+          Staged BUILD_INFO:
+          {{ staged_build_info.stdout | indent(2) }}
+
+          Source layout:  {{ layout }}
+          Source bins:    {{ bin_src }}
+          {% if do_link_libs %}Source libs:    {{ deps_src }}{% endif %}
+          Active bin dir: {{ active_bin }}
+          {% if do_link_libs %}Active lib dir: {{ active_lib }}{% endif %}
+          Backup dir:     {{ backup_dir }}
+
+          Will replace:
+            - {{ binary_paths | length }} binary symlinks under active_release/bin
+          {% if do_link_libs %}  - {{ staged_libs_count_raw.stdout | trim }} library symlinks under active_release/lib (one batch shell op)
+          {% else %}  - active_release/lib NOT touched
+              (default for mainnet-rpc; pass -e link_libs=yes to symlink target/release/deps/lib*.so){% endif %}
+          Validator service: NOT touched (you restart it manually).
+
+    - name: End play (DRY-RUN — no changes will be made)
+      meta: end_play
+      when: not confirmed
+
+    # ── Apply phase (only reached when confirm=yes) ────────────────────
+    - name: Ensure active_release/bin exists
+      file:
+        path: "{{ active_bin }}"
+        state: directory
+        owner: solv
+        group: solv
+        mode: '0755'
+
+    - name: Ensure active_release/lib exists
+      file:
+        path: "{{ active_lib }}"
+        state: directory
+        owner: solv
+        group: solv
+        mode: '0755'
+      when: do_link_libs
+
+    - name: Create backup directory
+      file:
+        path: "{{ backup_dir }}"
+        state: directory
+        owner: solv
+        group: solv
+        mode: '0755'
+
+    - name: Backup current active_release/bin (preserves symlinks)
+      become_user: solv
+      shell: cp -a "{{ active_bin }}" "{{ backup_dir }}/bin"
+      args:
+        creates: "{{ backup_dir }}/bin"
+
+    - name: Backup current active_release/lib (preserves symlinks)
+      become_user: solv
+      shell: cp -a "{{ active_lib }}" "{{ backup_dir }}/lib"
+      args:
+        creates: "{{ backup_dir }}/lib"
+      when: do_link_libs
+
+    # Single shell call instead of an Ansible loop:
+    # avoids 1 ssh+sudo round-trip per binary. Same matching rules as
+    # mainnet-rpc/install_agave.yml (agave-*, solana, solana-*, excluding
+    # .d/.rlib/.so).
+    - name: Symlink staged binaries into active_release/bin (batched)
+      become_user: solv
+      shell: |
+        set -e
+        cd "{{ bin_src }}"
+        n=0
+        shopt -s nullglob
+        for f in agave-* solana solana-*; do
+          [ -f "$f" ] || continue
+          case "$f" in *.d|*.rlib|*.so) continue;; esac
+          ln -sfn "{{ bin_src }}/$f" "{{ active_bin }}/$f"
+          n=$((n+1))
+        done
+        echo "linked=$n"
+      args:
+        executable: /bin/bash
+      register: bin_link_result
+      changed_when: "'linked=0' not in bin_link_result.stdout"
+
+    # Same single-shell pattern for libs (only when link_libs=yes).
+    - name: Symlink staged shared libraries into active_release/lib (batched)
+      become_user: solv
+      shell: |
+        set -e
+        cd "{{ deps_src }}"
+        n=0
+        for f in lib*.so; do
+          [ -f "$f" ] || continue
+          ln -sfn "{{ deps_src }}/$f" "{{ active_lib }}/$f"
+          n=$((n+1))
+        done
+        echo "linked=$n"
+      args:
+        executable: /bin/bash
+      register: lib_link_result
+      changed_when: "'linked=0' not in lib_link_result.stdout"
+      when: do_link_libs
+
+    - name: Verify active version after switch
+      become: no
+      shell: "{{ active_bin }}/agave-validator --version"
+      register: post_ver
+      changed_when: false
+
+    - name: Print post-switch summary
+      debug:
+        msg: |
+          ──────────────────────────────────────────────────────────────
+          ✅ SYMLINKS UPDATED
+          ──────────────────────────────────────────────────────────────
+          Host:               {{ inventory_hostname }}
+          Active version now: {{ post_ver.stdout }}
+          Backup at:          {{ backup_dir }}
+
+          ⚠️ Validator service NOT restarted yet. Restart manually when ready:
+            ssh {{ inventory_hostname }} 'sudo systemctl restart solv.service'
+            ssh {{ inventory_hostname }} 'sudo journalctl -u solv.service -f'
+
+          To roll back from this backup:
+            ssh {{ inventory_hostname }} '
+              sudo -u solv bash -c "
+                rm -rf {{ active_bin }} && cp -a {{ backup_dir }}/bin {{ active_bin }}
+                {% if do_link_libs %}rm -rf {{ active_lib }} && cp -a {{ backup_dir }}/lib {{ active_lib }}{% endif %}
+              "
+            '
+            ssh {{ inventory_hostname }} 'sudo systemctl restart solv.service'
+          ──────────────────────────────────────────────────────────────

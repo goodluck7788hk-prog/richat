@@ -1,7 +1,9 @@
 #![no_main]
 
 use {
-    agave_geyser_plugin_interface::geyser_plugin_interface::ReplicaTransactionInfoV3,
+    agave_geyser_plugin_interface::{
+        geyser_plugin_interface::ReplicaTransactionInfoV4, transaction_status_meta as mirror,
+    },
     arbitrary::Arbitrary,
     richat_plugin_agave::protobuf::ProtobufMessage,
     solana_account_decoder::parse_token::UiTokenAmount,
@@ -608,12 +610,74 @@ libfuzzer_sys::fuzz_target!(|fuzz_message: FuzzTransactionMessage| {
     };
     let message_hash = Hash::new_from_array(fuzz_message.transaction.message_hash);
 
-    let replica = ReplicaTransactionInfoV3 {
+    let meta: TransactionStatusMeta = fuzz_message.transaction.transaction_status_meta.into();
+    let inner_instruction_vecs = meta.inner_instructions.as_ref().map(|ixs| {
+        ixs.iter()
+            .map(|ixs| {
+                ixs.instructions
+                    .iter()
+                    .map(|ix| mirror::InnerInstruction {
+                        instruction: &ix.instruction,
+                        stack_height: ix.stack_height,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    });
+    let inner_instructions = meta
+        .inner_instructions
+        .as_ref()
+        .zip(inner_instruction_vecs.as_ref())
+        .map(|(ixs, instructions)| {
+            ixs.iter()
+                .zip(instructions)
+                .map(|(ixs, instructions)| mirror::InnerInstructions {
+                    index: ixs.index,
+                    instructions,
+                })
+                .collect::<Vec<_>>()
+        });
+    let log_messages = meta
+        .log_messages
+        .as_ref()
+        .map(|logs| logs.iter().map(String::as_str).collect::<Vec<_>>());
+    let pre_token_balances = meta
+        .pre_token_balances
+        .as_deref()
+        .map(mirror_token_balances);
+    let post_token_balances = meta
+        .post_token_balances
+        .as_deref()
+        .map(mirror_token_balances);
+    let rewards = meta.rewards.as_deref().map(mirror_rewards);
+    let transaction_status_meta = mirror::TransactionStatusMeta {
+        status: meta.status.as_ref().map(|_| ()),
+        fee: meta.fee,
+        pre_balances: &meta.pre_balances,
+        post_balances: &meta.post_balances,
+        inner_instructions: inner_instructions.as_deref(),
+        log_messages: log_messages.as_deref(),
+        pre_token_balances: pre_token_balances.as_deref(),
+        post_token_balances: post_token_balances.as_deref(),
+        rewards: rewards.as_deref(),
+        loaded_addresses: &meta.loaded_addresses,
+        return_data: meta
+            .return_data
+            .as_ref()
+            .map(|return_data| mirror::TransactionReturnData {
+                program_id: return_data.program_id,
+                data: &return_data.data,
+            }),
+        compute_units_consumed: meta.compute_units_consumed,
+        cost_units: meta.cost_units,
+    };
+
+    let replica = ReplicaTransactionInfoV4 {
         signature: &signature,
         message_hash: &message_hash,
         is_vote: fuzz_message.transaction.is_vote,
         transaction: &versioned_transaction,
-        transaction_status_meta: &fuzz_message.transaction.transaction_status_meta.into(),
+        transaction_status_meta: &transaction_status_meta,
         index: fuzz_message.transaction.index,
     };
 
@@ -634,3 +698,37 @@ libfuzzer_sys::fuzz_target!(|fuzz_message: FuzzTransactionMessage| {
         const_hex::encode(&vec_prost)
     );
 });
+
+fn mirror_rewards(rewards: &[Reward]) -> Vec<mirror::Reward<'_>> {
+    rewards
+        .iter()
+        .map(|reward| mirror::Reward {
+            pubkey: &reward.pubkey,
+            lamports: reward.lamports,
+            post_balance: reward.post_balance,
+            reward_type: reward.reward_type,
+            commission: reward.commission,
+            commission_bps: reward.commission_bps,
+        })
+        .collect()
+}
+
+fn mirror_token_balances(
+    balances: &[TransactionTokenBalance],
+) -> Vec<mirror::TransactionTokenBalance<'_>> {
+    balances
+        .iter()
+        .map(|balance| mirror::TransactionTokenBalance {
+            account_index: balance.account_index,
+            mint: &balance.mint,
+            ui_token_amount: mirror::UiTokenAmount {
+                ui_amount: balance.ui_token_amount.ui_amount,
+                decimals: balance.ui_token_amount.decimals,
+                amount: &balance.ui_token_amount.amount,
+                ui_amount_string: &balance.ui_token_amount.ui_amount_string,
+            },
+            owner: &balance.owner,
+            program_id: &balance.program_id,
+        })
+        .collect()
+}

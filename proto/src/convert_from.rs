@@ -192,8 +192,16 @@ pub fn create_tx_meta(meta: proto::TransactionStatusMeta) -> CreateResult<Transa
         fee: meta.fee,
         pre_balances: meta.pre_balances,
         post_balances: meta.post_balances,
-        inner_instructions: Some(create_meta_inner_instructions(meta.inner_instructions)?),
-        log_messages: Some(meta.log_messages),
+        inner_instructions: if meta.inner_instructions_none && meta.inner_instructions.is_empty() {
+            None
+        } else {
+            Some(create_meta_inner_instructions(meta.inner_instructions)?)
+        },
+        log_messages: if meta.log_messages_none && meta.log_messages.is_empty() {
+            None
+        } else {
+            Some(meta.log_messages)
+        },
         pre_token_balances: Some(create_token_balances(meta.pre_token_balances)?),
         post_token_balances: Some(create_token_balances(meta.post_token_balances)?),
         rewards: Some(meta_rewards),
@@ -378,6 +386,109 @@ mod tests {
         super::*,
         solana_message::v1::{Message as MessageV1, TransactionConfig},
     };
+
+    #[test]
+    fn transaction_meta_fidelity_preserves_absent_and_empty_fields() {
+        for (inner_instructions_none, log_messages_none) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let decoded = create_tx_meta(proto::TransactionStatusMeta {
+                inner_instructions_none,
+                log_messages_none,
+                return_data_none: true,
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(
+                decoded.inner_instructions.is_none(),
+                inner_instructions_none
+            );
+            assert_eq!(decoded.log_messages.is_none(), log_messages_none);
+            assert!(
+                decoded
+                    .inner_instructions
+                    .as_deref()
+                    .unwrap_or_default()
+                    .is_empty()
+            );
+            assert!(
+                decoded
+                    .log_messages
+                    .as_deref()
+                    .unwrap_or_default()
+                    .is_empty()
+            );
+            let encoded = crate::convert_to::create_transaction_meta(&decoded);
+            assert_eq!(encoded.inner_instructions_none, inner_instructions_none);
+            assert_eq!(encoded.log_messages_none, log_messages_none);
+        }
+    }
+
+    #[test]
+    fn transaction_meta_fidelity_preserves_nonempty_data_despite_none_flags() {
+        for (inner_instructions_none, log_messages_none) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let wire = proto::TransactionStatusMeta {
+                inner_instructions: vec![proto::InnerInstructions {
+                    index: 7,
+                    instructions: vec![proto::InnerInstruction {
+                        program_id_index: 9,
+                        accounts: vec![1, 2],
+                        data: vec![3, 4],
+                        stack_height: Some(0),
+                    }],
+                }],
+                inner_instructions_none,
+                log_messages: vec![String::new(), "message".to_owned(), "日志".to_owned()],
+                log_messages_none,
+                return_data_none: true,
+                ..Default::default()
+            };
+            let decoded = create_tx_meta(wire.clone()).unwrap();
+            assert_eq!(
+                decoded.inner_instructions,
+                Some(vec![InnerInstructions {
+                    index: 7,
+                    instructions: vec![InnerInstruction {
+                        instruction: CompiledInstruction {
+                            program_id_index: 9,
+                            accounts: vec![1, 2],
+                            data: vec![3, 4],
+                        },
+                        stack_height: Some(0),
+                    }],
+                }])
+            );
+            assert_eq!(decoded.log_messages, Some(wire.log_messages.clone()));
+            let encoded = crate::convert_to::create_transaction_meta(&decoded);
+            assert_eq!(encoded.inner_instructions, wire.inner_instructions);
+            assert_eq!(encoded.log_messages, wire.log_messages);
+            assert!(!encoded.inner_instructions_none);
+            assert!(!encoded.log_messages_none);
+        }
+    }
+
+    #[test]
+    fn transaction_meta_fidelity_validates_nonempty_data_despite_none_flags() {
+        for (index, program_id_index) in [(256, 0), (0, 256)] {
+            assert!(
+                create_tx_meta(proto::TransactionStatusMeta {
+                    inner_instructions: vec![proto::InnerInstructions {
+                        index,
+                        instructions: vec![proto::InnerInstruction {
+                            program_id_index,
+                            ..Default::default()
+                        }],
+                    }],
+                    inner_instructions_none: true,
+                    return_data_none: true,
+                    ..Default::default()
+                })
+                .is_err()
+            );
+        }
+    }
 
     type MessageDecoder = fn(proto::Message) -> CreateResult<VersionedMessage>;
 

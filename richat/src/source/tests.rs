@@ -34,6 +34,12 @@ use {
 #[path = "stability_tests.rs"]
 mod stability;
 
+#[path = "incident_20261027_tests.rs"]
+mod incident_20261027;
+
+#[path = "ingress_progress_tests.rs"]
+mod ingress_progress;
+
 #[derive(Clone)]
 struct ReplayUpstream {
     batches: Arc<Mutex<VecDeque<Vec<SubscribeUpdate>>>>,

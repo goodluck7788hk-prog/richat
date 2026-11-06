@@ -1,6 +1,9 @@
 use {
     super::{RewardWrapper, bytes_encode, bytes_encoded_len},
-    agave_geyser_plugin_interface::geyser_plugin_interface::ReplicaBlockInfoV4,
+    agave_geyser_plugin_interface::{
+        geyser_plugin_interface::ReplicaBlockInfoV5,
+        transaction_status_meta::RewardsAndNumPartitions,
+    },
     prost::{
         DecodeError, Message,
         bytes::{Buf, BufMut},
@@ -8,18 +11,17 @@ use {
     },
     richat_proto::convert_to,
     solana_clock::BankId,
-    solana_transaction_status::RewardsAndNumPartitions,
     std::ops::Deref,
 };
 
 #[derive(Debug)]
 pub struct BlockMeta<'a> {
-    blockinfo: &'a ReplicaBlockInfoV4<'a>,
+    blockinfo: &'a ReplicaBlockInfoV5<'a>,
     bank_id: BankId,
 }
 
 impl<'a> BlockMeta<'a> {
-    pub const fn new(blockinfo: &'a ReplicaBlockInfoV4<'a>, bank_id: BankId) -> Self {
+    pub const fn new(blockinfo: &'a ReplicaBlockInfoV5<'a>, bank_id: BankId) -> Self {
         Self { blockinfo, bank_id }
     }
 }
@@ -126,10 +128,10 @@ impl Message for BlockMeta<'_> {
 }
 
 #[derive(Debug)]
-struct RewardsAndNumPartitionsWrapper<'a>(&'a RewardsAndNumPartitions);
+struct RewardsAndNumPartitionsWrapper<'a>(&'a RewardsAndNumPartitions<'a>);
 
 impl<'a> Deref for RewardsAndNumPartitionsWrapper<'a> {
-    type Target = &'a RewardsAndNumPartitions;
+    type Target = &'a RewardsAndNumPartitions<'a>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -141,14 +143,14 @@ impl Message for RewardsAndNumPartitionsWrapper<'_> {
     where
         Self: Sized,
     {
-        encoding::message::encode_repeated(1, RewardWrapper::new(&self.rewards), buf);
+        encoding::message::encode_repeated(1, RewardWrapper::new(self.rewards), buf);
         if let Some(num_partitions) = self.num_partitions {
             encoding::message::encode(2, &convert_to::create_num_partitions(num_partitions), buf);
         }
     }
 
     fn encoded_len(&self) -> usize {
-        encoding::message::encoded_len_repeated(1, RewardWrapper::new(&self.rewards))
+        encoding::message::encoded_len_repeated(1, RewardWrapper::new(self.rewards))
             + if let Some(num_partitions) = self.num_partitions {
                 encoding::message::encoded_len(
                     2,

@@ -1,6 +1,10 @@
 mod alpenglow;
+mod convert;
 mod encoding;
 mod message;
+
+#[cfg(test)]
+mod agave_441_tests;
 
 pub use {
     encoding::{Account, BlockMeta, Entry, Slot, Transaction, bytes_encode, bytes_encoded_len},
@@ -140,11 +144,13 @@ mod tests {
     }
 
     fn encode_block_footer(
-        cert: &solana_entry::block_component::BlockFinalizationCert,
+        cert: &agave_geyser_plugin_interface::block_footer::BlockFinalizationCert<'_>,
     ) -> richat_proto::geyser::SubscribeUpdateBlockFooter {
         use {
-            agave_geyser_plugin_interface::geyser_plugin_interface::ReplicaBlockFooterInfo,
-            solana_entry::block_component::{BlockFooterV1, VersionedBlockFooter},
+            agave_geyser_plugin_interface::{
+                block_footer::{BlockFooterV1, VersionedBlockFooter},
+                geyser_plugin_interface::ReplicaBlockFooterInfo,
+            },
             solana_hash::Hash,
         };
 
@@ -152,8 +158,8 @@ mod tests {
         let block_footer = VersionedBlockFooter::V1(BlockFooterV1 {
             bank_hash: Hash::new_from_array([7; 32]),
             block_producer_time_nanos: 99,
-            block_user_agent: b"agent".to_vec(),
-            block_final_cert: Some(cert.clone()),
+            block_user_agent: b"agent",
+            block_final_cert: Some(*cert),
             skip_reward_cert: None,
             notar_reward_cert: None,
         });
@@ -187,9 +193,8 @@ mod tests {
     #[test]
     pub fn test_encode_block_footer_slow_finalization() {
         use {
-            agave_votor_messages::certificate::CertSignature,
+            agave_geyser_plugin_interface::block_footer::{BlockFinalizationCert, VotesAggregate},
             solana_bls_signatures::{Keypair, Signature, SignatureCompressed},
-            solana_entry::block_component::{BlockFinalizationCert, VotesAggregate},
             solana_hash::Hash,
         };
 
@@ -199,14 +204,14 @@ mod tests {
         let cert = BlockFinalizationCert {
             slot: 10,
             block_id: Hash::new_from_array([1; 32]),
-            final_aggregate: VotesAggregate::from_cert_signature(CertSignature {
-                signature: final_signature,
-                bitmap: vec![1, 2, 3],
+            final_aggregate: VotesAggregate {
+                signature: SignatureCompressed::try_from(&final_signature).unwrap(),
+                bitmap: &[1, 2, 3],
+            },
+            notar_aggregate: Some(VotesAggregate {
+                signature: SignatureCompressed::try_from(&notar_signature).unwrap(),
+                bitmap: &[4, 5],
             }),
-            notar_aggregate: Some(VotesAggregate::from_cert_signature(CertSignature {
-                signature: notar_signature,
-                bitmap: vec![4, 5],
-            })),
         };
 
         let final_cert = encode_block_footer(&cert).block_final_cert.unwrap();
@@ -231,16 +236,29 @@ mod tests {
 
     #[test]
     pub fn test_encode_block_footer_invalid_cert_dropped() {
-        let cert = solana_entry::block_component::BlockFinalizationCert::new_for_tests();
+        use {
+            agave_geyser_plugin_interface::block_footer::{BlockFinalizationCert, VotesAggregate},
+            solana_bls_signatures::{BLS_SIGNATURE_COMPRESSED_SIZE, SignatureCompressed},
+            solana_hash::Hash,
+        };
+
+        let cert = BlockFinalizationCert {
+            slot: 10,
+            block_id: Hash::default(),
+            final_aggregate: VotesAggregate {
+                signature: SignatureCompressed([0; BLS_SIGNATURE_COMPRESSED_SIZE]),
+                bitmap: &[],
+            },
+            notar_aggregate: None,
+        };
         assert!(encode_block_footer(&cert).block_final_cert.is_none());
     }
 
     #[test]
     fn test_encode_block_footer_fast_finalization() {
         use {
-            agave_votor_messages::certificate::CertSignature,
+            agave_geyser_plugin_interface::block_footer::{BlockFinalizationCert, VotesAggregate},
             solana_bls_signatures::{Keypair, Signature, SignatureCompressed},
-            solana_entry::block_component::{BlockFinalizationCert, VotesAggregate},
             solana_hash::Hash,
         };
 
@@ -248,10 +266,10 @@ mod tests {
         let cert = BlockFinalizationCert {
             slot: 10,
             block_id: Hash::new_from_array([2; 32]),
-            final_aggregate: VotesAggregate::from_cert_signature(CertSignature {
-                signature,
-                bitmap: vec![6, 7],
-            }),
+            final_aggregate: VotesAggregate {
+                signature: SignatureCompressed::try_from(&signature).unwrap(),
+                bitmap: &[6, 7],
+            },
             notar_aggregate: None,
         };
         let final_cert = encode_block_footer(&cert).block_final_cert.unwrap();
@@ -269,48 +287,50 @@ mod tests {
     #[test]
     fn test_encode_block_footer_reward_certificates_survive_invalid_final_cert() {
         use {
-            agave_geyser_plugin_interface::geyser_plugin_interface::ReplicaBlockFooterInfo,
-            agave_votor_messages::{
-                certificate::CertSignature,
-                reward_certificate::{NotarRewardCertificate, SkipRewardCertificate},
+            agave_geyser_plugin_interface::{
+                block_footer::{
+                    BlockFinalizationCert, BlockFooterV1, NotarRewardCertificate,
+                    SkipRewardCertificate, VersionedBlockFooter, VotesAggregate,
+                },
+                geyser_plugin_interface::ReplicaBlockFooterInfo,
             },
-            solana_bls_signatures::{Keypair, Signature, SignatureCompressed},
-            solana_entry::block_component::{
-                BlockFinalizationCert, BlockFooterV1, VersionedBlockFooter, VotesAggregate,
+            solana_bls_signatures::{
+                BLS_SIGNATURE_COMPRESSED_SIZE, Keypair, Signature, SignatureCompressed,
             },
             solana_hash::Hash,
         };
 
         let signature = Signature::from(Keypair::new().sign(b"reward"));
         let compressed = SignatureCompressed::try_from(&signature).unwrap();
-        let invalid = BlockFinalizationCert::new_for_tests();
         let cert = BlockFinalizationCert {
             slot: 10,
             block_id: Hash::new_from_array([2; 32]),
-            final_aggregate: VotesAggregate::from_cert_signature(CertSignature {
-                signature,
-                bitmap: vec![6],
+            final_aggregate: VotesAggregate {
+                signature: compressed,
+                bitmap: &[6],
+            },
+            notar_aggregate: Some(VotesAggregate {
+                signature: SignatureCompressed([0; BLS_SIGNATURE_COMPRESSED_SIZE]),
+                bitmap: &[],
             }),
-            notar_aggregate: Some(invalid.final_aggregate),
         };
         for final_cert in [None, Some(cert)] {
             let footer = VersionedBlockFooter::V1(BlockFooterV1 {
                 bank_hash: Hash::new_from_array([7; 32]),
                 block_producer_time_nanos: 99,
-                block_user_agent: b"agent".to_vec(),
+                block_user_agent: b"agent",
                 block_final_cert: final_cert,
-                skip_reward_cert: Some(
-                    SkipRewardCertificate::try_new(8, compressed, vec![1, 2]).unwrap(),
-                ),
-                notar_reward_cert: Some(
-                    NotarRewardCertificate::try_new(
-                        9,
-                        Hash::new_from_array([3; 32]),
-                        compressed,
-                        vec![4, 5],
-                    )
-                    .unwrap(),
-                ),
+                skip_reward_cert: Some(SkipRewardCertificate {
+                    slot: 8,
+                    signature: compressed,
+                    bitmap: &[1, 2],
+                }),
+                notar_reward_cert: Some(NotarRewardCertificate {
+                    slot: 9,
+                    block_id: Hash::new_from_array([3; 32]),
+                    signature: compressed,
+                    bitmap: &[4, 5],
+                }),
             });
             let replica = ReplicaBlockFooterInfo {
                 slot: 10,
