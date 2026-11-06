@@ -8,6 +8,7 @@ use {
     richat::{
         channel::Messages,
         config::Config,
+        evidence::Recorder,
         grpc::server::{GrpcServer, backlog::BacklogMetrics},
         pubsub::server::PubSubServer,
         richat::server::RichatServer,
@@ -78,6 +79,7 @@ fn main() -> anyhow::Result<()> {
     // Shutdown channel/flag
     let shutdown = CancellationToken::new();
     let is_ready = Arc::new(AtomicBool::new(false));
+    let evidence = Recorder::new(config.source_evidence);
 
     // Create channel runtime (receive messages from solana node / richat)
     let config_path = args.config.clone();
@@ -107,9 +109,11 @@ fn main() -> anyhow::Result<()> {
             let is_ready = Arc::clone(&is_ready);
             let reload_notify = Arc::clone(&reload_notify);
             let mut sender = sender;
+            let evidence = evidence.clone();
             move || {
                 let runtime = config.channel.tokio.build_runtime("richatSource")?;
                 runtime.block_on(async move {
+                    if evidence.enabled() { tokio::spawn(evidence.clone().heartbeat(shutdown.clone())); }
                     if let Some((metadata_path, segments_path, interval)) = disk_size_poll_config {
                         let shutdown = shutdown.clone();
                         tokio::spawn(richat::storage::poll_disk_size(
@@ -120,9 +124,10 @@ fn main() -> anyhow::Result<()> {
                         ));
                     }
 
-                    let mut stream = Subscriptions::new(
+                    let mut stream = Subscriptions::new_with_evidence(
                         config.channel.sources,
                         replay_from_slot,
+                        evidence.clone(),
                     )
                     .await?;
                     is_ready.store(true, Ordering::Relaxed);
@@ -137,14 +142,22 @@ fn main() -> anyhow::Result<()> {
                         tokio::select! {
                             biased;
                             message = stream.next() => match message {
-                                Some(Ok((source_name, message))) => sender.push(dedup_mode, source_name, message)?,
+                                Some(Ok((source_name, message))) => {
+                                    let result = stream.publish_with(|| sender.push(dedup_mode, source_name, message));
+                                    if result.is_err() { stream.record_failure("publish_failed"); evidence.flush_budget().await; }
+                                    result?;
+                                },
                                 Some(Err(error @ ReceiveError::ReplayFailed)) => {
+                                    stream.record_failure("replay_failed");
+                                    evidence.flush_budget().await;
                                     eprintln!("Error: {error:?}");
                                     std::process::exit(2);
                                 }
-                                Some(Err(error)) => return Err(
-                                    anyhow::Error::new(error).context(format!("source: {}", stream.get_last_polled_name()))
-                                ),
+                                Some(Err(error)) => {
+                                    stream.record_failure("source_failed");
+                                    evidence.flush_budget().await;
+                                    return Err(anyhow::Error::new(error).context(format!("source: {}", stream.get_last_polled_name())));
+                                },
                                 None => anyhow::bail!("source stream finished"),
                             },
                             _ = reload_notify.notified(), if sources_sighup_reload && !reload_in_progress => {
@@ -179,9 +192,13 @@ fn main() -> anyhow::Result<()> {
     // Create runtime for incoming connections
     let apps_jh = thread::Builder::new().name("richatApp".to_owned()).spawn({
         let shutdown = shutdown.clone();
+        let evidence = evidence.clone();
         move || {
             let runtime = config.apps.tokio.build_runtime("richatApp")?;
             runtime.block_on(async move {
+                if evidence.enabled() {
+                    tokio::spawn(evidence.run(shutdown.clone()));
+                }
                 let backlog_metrics = BacklogMetrics::new(messages.clone());
                 let richat_fut = if let Some(config) = config.apps.richat {
                     RichatServer::spawn(config, messages.clone(), shutdown.clone())

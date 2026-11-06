@@ -1,5 +1,6 @@
 // Based on https://github.com/tokio-rs/tokio/blob/master/tokio/src/sync/broadcast.rs
 use {
+    self::evidence::{ErrorEvidence, ErrorRateLimit, LagReason},
     crate::{
         config::ConfigChannel,
         metrics,
@@ -27,6 +28,8 @@ use {
         task::{Context, Poll, Waker},
     },
 };
+
+mod evidence;
 
 #[derive(Debug, Clone)]
 pub struct Sender {
@@ -253,14 +256,21 @@ impl Subscribe for Sender {
 
         let state = shared.state_lock();
         let next = match replay_from_slot {
-            Some(slot) => state.slots.get(&slot).map(|s| s.head).ok_or_else(|| {
-                match state.slots.first_key_value() {
-                    Some((key, _value)) => SubscribeError::SlotNotAvailable {
-                        first_available: *key,
-                    },
-                    None => SubscribeError::NotInitialized,
+            Some(slot) => match state.slots.get(&slot) {
+                Some(entry) => entry.head,
+                None => {
+                    let error = match state.slots.first_key_value() {
+                        Some((key, _)) => SubscribeError::SlotNotAvailable {
+                            first_available: *key,
+                        },
+                        None => SubscribeError::NotInitialized,
+                    };
+                    let evidence = ErrorEvidence::replay(&shared, &state, slot);
+                    drop(state);
+                    evidence.emit(None);
+                    return Err(error);
                 }
-            })?,
+            },
             None => state.tail.wrapping_add(1),
         };
         drop(state);
@@ -271,6 +281,7 @@ impl Subscribe for Sender {
             shared,
             next,
             finished: false,
+            evidence_limit: ErrorRateLimit::reader(),
             enable_notifications_accounts: !filter.disable_accounts,
             enable_notifications_transactions: !filter.disable_transactions,
             enable_notifications_entries: !filter.disable_entries,
@@ -284,6 +295,7 @@ pub struct Receiver {
     shared: Arc<Shared>,
     next: u64,
     finished: bool,
+    evidence_limit: ErrorRateLimit,
     enable_notifications_accounts: bool,
     enable_notifications_transactions: bool,
     enable_notifications_entries: bool,
@@ -316,17 +328,46 @@ impl Receiver {
                     return Err(RecvError::Closed);
                 }
                 if item.pos != self.next {
-                    return if item.pos < self.next {
+                    if item.pos < self.next {
                         state.wakers.push(waker.clone());
-                        Ok(None)
-                    } else {
-                        Err(RecvError::Lagged)
-                    };
+                        return Ok(None);
+                    }
+                    let observed = (item.pos, item.slot);
+                    drop(item);
+                    let evidence = ErrorEvidence::lagged(
+                        &self.shared,
+                        &state,
+                        LagReason::PositionOverwrite,
+                        self.next,
+                        self.next,
+                        observed,
+                    );
+                    drop(state);
+                    evidence.emit(Some(&mut self.evidence_limit));
+                    return Err(RecvError::Lagged);
                 }
             }
 
             self.next = self.next.wrapping_add(1);
-            let (plugin_notification, item) = item.data.clone().ok_or(RecvError::Lagged)?;
+            let (plugin_notification, item) = match item.data.clone() {
+                Some(data) => data,
+                None => {
+                    let observed = (item.pos, item.slot);
+                    drop(item);
+                    let state = self.shared.state_lock();
+                    let evidence = ErrorEvidence::lagged(
+                        &self.shared,
+                        &state,
+                        LagReason::ByteEviction,
+                        self.next.wrapping_sub(1),
+                        self.next,
+                        observed,
+                    );
+                    drop(state);
+                    evidence.emit(Some(&mut self.evidence_limit));
+                    return Err(RecvError::Lagged);
+                }
+            };
             match plugin_notification {
                 PluginNotification::Account if !self.enable_notifications_accounts => continue,
                 PluginNotification::Transaction if !self.enable_notifications_transactions => {

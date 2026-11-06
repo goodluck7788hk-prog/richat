@@ -371,3 +371,291 @@ async fn concurrent_pending_publication_preserves_wakeups_without_retention_pres
     producer.join().unwrap();
     result.expect("publication or wakeup stalled despite at most one outstanding notification");
 }
+
+thread_local! {
+    static EVIDENCE_OBSERVER: std::cell::RefCell<Option<Arc<EvidenceObserver>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+struct EvidenceObserver {
+    sender: Sender,
+    records: Mutex<Vec<String>>,
+}
+
+struct EvidenceLogger;
+
+impl log::Log for EvidenceLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.target() == "richat_plugin_agave::channel::evidence"
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let observer = EVIDENCE_OBSERVER.with(|observer| observer.borrow().clone());
+        if let Some(observer) = observer {
+            assert!(observer.sender.shared.state.try_lock().is_ok());
+            for item in &observer.sender.shared.buffer {
+                assert!(item.try_lock().is_ok());
+            }
+            let mut stream = observer.sender.subscribe(None, None).unwrap();
+            assert_eq!(poll_slot(&mut stream), Poll::Pending);
+            let output = record.args().to_string();
+            assert!(output.len() <= 1024);
+            for field in output.split_whitespace() {
+                let (key, value) = field.split_once('=').expect("structured scalar field");
+                assert!(
+                    key.chars()
+                        .all(|character| character.is_ascii_lowercase() || character == '_')
+                );
+                assert!(
+                    value
+                        .chars()
+                        .all(|character| character.is_ascii_alphanumeric() || character == '_')
+                );
+            }
+            observer.records.lock().unwrap().push(output);
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+struct ObserveEvidence;
+
+impl Drop for ObserveEvidence {
+    fn drop(&mut self) {
+        EVIDENCE_OBSERVER.with(|observer| *observer.borrow_mut() = None);
+    }
+}
+
+fn observe_evidence(sender: &Sender) -> (ObserveEvidence, Arc<EvidenceObserver>) {
+    static INITIALIZE: std::sync::Once = std::sync::Once::new();
+    INITIALIZE.call_once(|| {
+        log::set_logger(&EvidenceLogger).unwrap();
+        log::set_max_level(log::LevelFilter::Trace);
+    });
+    let observer = Arc::new(EvidenceObserver {
+        sender: sender.clone(),
+        records: Mutex::new(Vec::new()),
+    });
+    EVIDENCE_OBSERVER.with(|current| {
+        assert!(current.borrow().is_none());
+        *current.borrow_mut() = Some(Arc::clone(&observer));
+    });
+    (ObserveEvidence, observer)
+}
+
+fn evidence_fields(output: &str) -> BTreeMap<&str, &str> {
+    output
+        .split_whitespace()
+        .map(|field| field.split_once('=').unwrap())
+        .collect()
+}
+
+fn raw_receiver(sender: &Sender, next: u64) -> Receiver {
+    Receiver {
+        shared: Arc::clone(&sender.shared),
+        next,
+        finished: false,
+        evidence_limit: ErrorRateLimit::reader(),
+        enable_notifications_accounts: true,
+        enable_notifications_transactions: true,
+        enable_notifications_entries: true,
+    }
+}
+
+#[test]
+fn error_evidence_distinguishes_real_failures_and_bounds_reentrant_logging() {
+    let started = std::time::Instant::now();
+    let mut emitted = 0;
+
+    {
+        let sender = sender(4, 1_048_576);
+        push_slot(&sender, 1);
+        let mut stream = sender.subscribe(Some(1), None).unwrap();
+        let mut receiver = raw_receiver(&sender, 5);
+        for slot in 2..=8 {
+            push_slot(&sender, slot);
+        }
+        let retained_bytes = sender.shared.state_lock().bytes_total.to_string();
+        let (_guard, observer) = observe_evidence(&sender);
+        assert_eq!(
+            poll_slot(&mut stream),
+            Poll::Ready(Some(Err(RecvError::Lagged)))
+        );
+        assert_eq!(poll_slot(&mut stream), Poll::Ready(None));
+        for _ in 0..100 {
+            assert_eq!(receiver.recv_ref(&noop_waker()), Err(RecvError::Lagged));
+            assert_eq!(receiver.next, 5);
+        }
+        let records = observer.records.lock().unwrap();
+        assert_eq!(
+            records.len(),
+            2,
+            "one record per reader despite repeated errors"
+        );
+        for output in records.iter() {
+            let fields = evidence_fields(output);
+            for (key, expected) in [
+                ("error", "lagged"),
+                ("reason", "position_overwrite"),
+                ("next_position", "5"),
+                ("next_after_error", "5"),
+                ("observed_position", "9"),
+                ("observed_slot", "5"),
+                ("head", "9"),
+                ("tail", "12"),
+                ("capacity", "4"),
+                ("bytes_total", retained_bytes.as_str()),
+                ("bytes_limit", "1048576"),
+                ("head_slot", "5"),
+                ("tail_slot", "8"),
+                ("first_available_slot", "5"),
+                ("last_available_slot", "8"),
+                ("requested_replay_slot", "none"),
+            ] {
+                assert_eq!(fields.get(key), Some(&expected), "{output}");
+            }
+        }
+        emitted += records.len();
+    }
+
+    {
+        let sender = sender(64, 64);
+        push_slot(&sender, 1);
+        let mut receiver = raw_receiver(&sender, 65);
+        for slot in 2..=16 {
+            push_slot(&sender, slot);
+        }
+        let (head, tail, retained_bytes) = {
+            let state = sender.shared.state_lock();
+            (
+                state.head.to_string(),
+                state.tail.to_string(),
+                state.bytes_total.to_string(),
+            )
+        };
+        let (_guard, observer) = observe_evidence(&sender);
+        assert_eq!(receiver.recv_ref(&noop_waker()), Err(RecvError::Lagged));
+        assert_eq!(receiver.next, 66);
+        let records = observer.records.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        let fields = evidence_fields(&records[0]);
+        for (key, expected) in [
+            ("error", "lagged"),
+            ("reason", "byte_eviction"),
+            ("next_position", "65"),
+            ("next_after_error", "66"),
+            ("observed_position", "65"),
+            ("observed_slot", "1"),
+            ("head", head.as_str()),
+            ("tail", tail.as_str()),
+            ("capacity", "64"),
+            ("bytes_total", retained_bytes.as_str()),
+            ("bytes_limit", "64"),
+            ("tail_slot", "16"),
+            ("last_available_slot", "16"),
+        ] {
+            assert_eq!(fields.get(key), Some(&expected), "{}", records[0]);
+        }
+        emitted += records.len();
+    }
+
+    {
+        let sender = sender(4, 1_048_576);
+        push_slot(&sender, 10);
+        push_slot(&sender, 12);
+        let (_guard, observer) = observe_evidence(&sender);
+        for (requested, reason) in [
+            (9, "old"),
+            (13, "future"),
+            (11, "numeric_gap"),
+            (u64::MAX, "future"),
+        ] {
+            assert!(matches!(
+                sender.subscribe(Some(requested), None),
+                Err(SubscribeError::SlotNotAvailable {
+                    first_available: 10
+                })
+            ));
+            let records = observer.records.lock().unwrap();
+            let output = records.last().expect("replay refusal evidence");
+            let fields = evidence_fields(output);
+            assert_eq!(fields["error"], "slot_not_available");
+            assert_eq!(fields["reason"], reason);
+            assert_eq!(fields["requested_replay_slot"], requested.to_string());
+            for (key, expected) in [
+                ("next_position", "none"),
+                ("next_after_error", "none"),
+                ("observed_position", "none"),
+                ("observed_slot", "none"),
+                ("head", "5"),
+                ("tail", "6"),
+                ("capacity", "4"),
+                ("head_slot", "10"),
+                ("tail_slot", "12"),
+                ("first_available_slot", "10"),
+                ("last_available_slot", "12"),
+            ] {
+                assert_eq!(fields.get(key), Some(&expected), "{output}");
+            }
+        }
+        assert_eq!(observer.records.lock().unwrap().len(), 4);
+        emitted += 4;
+        let mut stream = sender.subscribe(Some(10), None).unwrap();
+        assert_eq!(poll_slot(&mut stream), Poll::Ready(Some(Ok(10))));
+        assert_eq!(poll_slot(&mut stream), Poll::Ready(Some(Ok(12))));
+        assert_eq!(poll_slot(&mut stream), Poll::Pending);
+        sender.close();
+        assert_eq!(
+            poll_slot(&mut stream),
+            Poll::Ready(Some(Err(RecvError::Closed)))
+        );
+        assert_eq!(poll_slot(&mut stream), Poll::Ready(None));
+        assert_eq!(observer.records.lock().unwrap().len(), 4);
+    }
+
+    {
+        let sender = sender(4, 1_048_576);
+        let (_guard, observer) = observe_evidence(&sender);
+        assert!(matches!(
+            sender.subscribe(Some(7), None),
+            Err(SubscribeError::NotInitialized)
+        ));
+        {
+            let records = observer.records.lock().unwrap();
+            assert_eq!(records.len(), 1);
+            let fields = evidence_fields(&records[0]);
+            for (key, expected) in [
+                ("error", "not_initialized"),
+                ("reason", "uninitialized"),
+                ("requested_replay_slot", "7"),
+                ("head", "5"),
+                ("tail", "4"),
+                ("bytes_total", "0"),
+                ("head_slot", "none"),
+                ("tail_slot", "none"),
+                ("first_available_slot", "none"),
+                ("last_available_slot", "none"),
+            ] {
+                assert_eq!(fields.get(key), Some(&expected), "{}", records[0]);
+            }
+        }
+        for _ in 0..10_000 {
+            assert!(matches!(
+                sender.subscribe(Some(7), None),
+                Err(SubscribeError::NotInitialized)
+            ));
+        }
+        emitted += observer.records.lock().unwrap().len();
+    }
+
+    let maximum_records = 16 * (started.elapsed().as_secs() + 2) as usize;
+    assert!(
+        emitted <= maximum_records,
+        "global error-path output was not bounded: {emitted}"
+    );
+}

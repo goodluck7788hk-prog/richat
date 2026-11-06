@@ -34,6 +34,9 @@ use {
 #[path = "stability_tests.rs"]
 mod stability;
 
+#[path = "evidence_pipeline_tests.rs"]
+mod evidence_pipeline;
+
 #[path = "incident_20261027_tests.rs"]
 mod incident_20261027;
 
