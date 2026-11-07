@@ -4,10 +4,19 @@ use {
 };
 
 async fn run_fixture(enabled: bool, hold_publisher: bool) -> anyhow::Result<Vec<u64>> {
+    run_sized_fixture(enabled, hold_publisher, 2100, 1).await
+}
+
+async fn run_sized_fixture(
+    enabled: bool,
+    hold_publisher: bool,
+    records: usize,
+    fifo: usize,
+) -> anyhow::Result<Vec<u64>> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let shutdown = CancellationToken::new();
     let _guard = shutdown.clone().drop_guard();
-    let expected: Vec<_> = (100..2200).collect();
+    let expected: Vec<_> = (100..100 + records as u64).collect();
     let upstream = ReplayUpstream {
         batches: Arc::new(Mutex::new(VecDeque::from([expected
             .iter()
@@ -31,7 +40,13 @@ async fn run_fixture(enabled: bool, hold_publisher: bool) -> anyhow::Result<Vec<
     )
     .await?;
     let server_task = tokio::spawn(server);
-    let config = config(format!("http://{address}"), MessageParserEncoding::Prost);
+    let mut config = config(format!("http://{address}"), MessageParserEncoding::Prost);
+    for source in &mut config.sources {
+        if let ConfigChannelSource::Grpc { general, .. } = source {
+            general.channel_size = fifo;
+        }
+    }
+    config.config.max_messages = (records + 1).next_power_of_two();
     let (mut messages, threads) = Messages::new(
         MessageParserEncoding::Prost,
         config.config.clone(),
@@ -102,9 +117,12 @@ async fn run_fixture(enabled: bool, hold_publisher: bool) -> anyhow::Result<Vec<
         let observation = trace.observation();
         assert_eq!(
             observation.publisher.unwrap().counts[Count::PublishReturns as usize],
-            2048
+            records as u64 / 1024 * 1024
         );
-        assert!(observation.ingress.unwrap().counts[Count::Enqueued as usize] >= 2048);
+        assert!(
+            observation.ingress.unwrap().counts[Count::Enqueued as usize]
+                >= records as u64 / 1024 * 1024
+        );
         recorder.sample();
         assert!(!trace.history().is_empty());
     } else {
@@ -131,6 +149,14 @@ async fn actual_grpc_input_is_identical_with_evidence_enabled_and_disabled() {
         run_fixture(false, false).await.unwrap(),
         run_fixture(true, false).await.unwrap()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_minute_evidence_preserves_a_real_stream_larger_than_the_fifo() {
+    let disabled = run_sized_fixture(false, false, 32768, 16384).await.unwrap();
+    let enabled = run_sized_fixture(true, false, 32768, 16384).await.unwrap();
+    assert_eq!(disabled, enabled);
+    assert_eq!(enabled.len(), 32768);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

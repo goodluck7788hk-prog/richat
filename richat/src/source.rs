@@ -5,7 +5,7 @@ use {
             ConfigChannelSource, ConfigChannelSourceGeneral, ConfigChannelSourceReconnect,
             ConfigGrpcClientSource,
         },
-        evidence::{Count, Recorder, Rejection, Source, Timing, WeakSource, Writer},
+        evidence::{Count, Phase, Recorder, Rejection, Source, Timing, WeakSource, Writer},
     },
     anyhow::Context as _,
     futures::{
@@ -507,6 +507,9 @@ impl Subscription {
         tokio::spawn(async move {
             loop {
                 let sampled = probe.as_ref().is_some_and(Writer::sample_due);
+                if let Some(probe) = probe.as_ref() {
+                    probe.mark(Phase::Receive);
+                }
                 let receiving = probe
                     .as_mut()
                     .filter(|_| sampled)
@@ -544,6 +547,7 @@ impl Subscription {
                         if let Some(probe) = probe.as_mut() {
                             probe.count(Count::Frames, 1);
                             probe.count(Count::Bytes, data.len() as u64);
+                            probe.mark(Phase::Parse);
                         }
                         let parsing = probe
                             .as_mut()
@@ -645,6 +649,9 @@ impl Subscription {
                 };
 
                 let business = message.is_ok();
+                if let Some(probe) = probe.as_ref() {
+                    probe.mark(Phase::Enqueue);
+                }
                 let mut enqueueing = probe
                     .as_mut()
                     .filter(|_| sampled)
@@ -800,8 +807,10 @@ impl Subscriptions {
         let sampled = probe.sample_due();
         probe.count(Count::Dequeued, 1);
         probe.count(Count::PublishAttempts, 1);
+        probe.mark(Phase::Publish);
         let started = sampled.then(|| probe.start(Timing::Publish));
         let result = publish();
+        probe.mark(Phase::Idle);
         if let Some(started) = started {
             probe.finish(Timing::Publish, started);
         }

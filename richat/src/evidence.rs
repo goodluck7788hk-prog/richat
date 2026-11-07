@@ -14,9 +14,10 @@ use {
 };
 
 const BATCH: u64 = 1024;
-const HISTORY: usize = 60;
+const HISTORY: usize = 121;
+const HISTORY_WINDOW_NS: u64 = 120_000_000_000;
 const MAX_SOURCES: usize = 64;
-const MAX_EVENT_BYTES: usize = 65_536;
+const MAX_EVENT_BYTES: usize = 262_144;
 const COUNTS: usize = 10;
 const TIMINGS: usize = 4;
 const COUNT_NAMES: [&str; COUNTS] = [
@@ -55,6 +56,40 @@ pub enum Timing {
     Publish,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u64)]
+pub enum Phase {
+    Idle = 1,
+    Receive,
+    Parse,
+    Enqueue,
+    Publish,
+    Finished,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Progress {
+    pub record: u64,
+    pub phase: Phase,
+    pub observed_since_ns: u64,
+}
+
+impl Progress {
+    fn carry_since(&mut self, previous: Option<Self>) {
+        if let Some(previous) = previous {
+            if self.record == previous.record && self.phase == previous.phase {
+                self.observed_since_ns = previous.observed_since_ns;
+            }
+        }
+    }
+
+    fn stalled(&self, now: u64) -> bool {
+        matches!(self.phase, Phase::Parse | Phase::Enqueue | Phase::Publish)
+            && now.saturating_sub(self.observed_since_ns) >= 1_000_000_000
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Snapshot {
     pub counts: [u64; COUNTS],
@@ -70,6 +105,7 @@ struct Probe {
     operation_version: AtomicU64,
     operation_kind: AtomicU64,
     operation_started: AtomicU64,
+    progress: AtomicU64,
 }
 
 impl Probe {
@@ -81,6 +117,7 @@ impl Probe {
             operation_version: AtomicU64::new(0),
             operation_kind: AtomicU64::new(0),
             operation_started: AtomicU64::new(0),
+            progress: AtomicU64::new(0),
         })
     }
 
@@ -121,6 +158,24 @@ impl Probe {
             }
         }
         None
+    }
+
+    fn progress(&self, now: u64) -> Option<Progress> {
+        let value = self.progress.load(Ordering::Relaxed);
+        let phase = match value & 7 {
+            1 => Phase::Idle,
+            2 => Phase::Receive,
+            3 => Phase::Parse,
+            4 => Phase::Enqueue,
+            5 => Phase::Publish,
+            6 => Phase::Finished,
+            _ => return None,
+        };
+        Some(Progress {
+            record: value >> 3,
+            phase,
+            observed_since_ns: now,
+        })
     }
 }
 
@@ -168,6 +223,13 @@ impl Writer {
     #[inline]
     pub fn sample_due(&self) -> bool {
         self.records & (BATCH - 1) == 0
+    }
+
+    #[inline]
+    pub fn mark(&self, phase: Phase) {
+        self.probe
+            .progress
+            .store((self.records << 3) | phase as u64, Ordering::Relaxed);
     }
 
     #[inline]
@@ -236,6 +298,7 @@ impl Writer {
 impl Drop for Writer {
     fn drop(&mut self) {
         self.flush();
+        self.mark(Phase::Finished);
         self.probe.operation_kind.store(0, Ordering::Release);
         self.probe.finished.store(true, Ordering::Release);
     }
@@ -296,6 +359,8 @@ pub struct Observation {
     pub publisher_operation: Option<Operation>,
     pub ingress_operation_available: bool,
     pub publisher_operation_available: bool,
+    pub ingress_progress: Option<Progress>,
+    pub publisher_progress: Option<Progress>,
 }
 
 struct Event {
@@ -397,6 +462,12 @@ impl Recorder {
                 recorder: self.clone(),
             };
             let observation = source.observation();
+            let ingress_stalled = observation
+                .ingress_progress
+                .is_some_and(|progress| progress.stalled(observation.sampled_at_ns));
+            let publisher_stalled = observation
+                .publisher_progress
+                .is_some_and(|progress| progress.stalled(observation.sampled_at_ns));
             let pending_handoff = observation.ingress_operation.is_some_and(|operation| {
                 operation.timing == Timing::Enqueue as usize
                     && observation
@@ -418,13 +489,18 @@ impl Recorder {
                     >= 3_000_000_000;
             let now = observation.sampled_at_ns;
             if let Ok(mut history) = source.inner.history.try_lock() {
-                if history.len() == HISTORY {
+                expire_history(&mut history, now);
+                if history.len() >= HISTORY {
                     history.pop_front();
                 }
                 history.push_back(observation);
             }
             let last = source.inner.last_stall_ns.load(Ordering::Relaxed);
-            if (pending_handoff || pending_publish || heartbeat_stale)
+            if (ingress_stalled
+                || publisher_stalled
+                || pending_handoff
+                || pending_publish
+                || heartbeat_stale)
                 && (last == 0 || now.saturating_sub(last) >= 30_000_000_000)
             {
                 source
@@ -432,7 +508,11 @@ impl Recorder {
                     .last_stall_ns
                     .store(now.max(1), Ordering::Relaxed);
                 source.emit(
-                    if pending_handoff {
+                    if ingress_stalled {
+                        "ingress_stage_stalled"
+                    } else if publisher_stalled {
+                        "publish_stage_stalled"
+                    } else if pending_handoff {
                         "handoff_pending"
                     } else if pending_publish {
                         "sampled_publish_pending"
@@ -526,13 +606,14 @@ impl Source {
     }
 
     pub fn observation(&self) -> Observation {
+        let now = nanos(self.recorder.inner.origin);
         let session = self.inner.session.try_lock().ok();
         let available = session.is_some();
         let session = session.as_deref().and_then(Option::as_ref);
         let ingress_operation = session.and_then(|session| session.ingress.operation());
         let publisher_operation = self.inner.publisher.operation();
-        Observation {
-            sampled_at_ns: nanos(self.recorder.inner.origin),
+        let mut observation = Observation {
+            sampled_at_ns: now,
             source_heartbeat_at_ns: self.recorder.inner.heartbeat.load(Ordering::Relaxed),
             session_available: available,
             generation: session.map_or(0, |session| session.generation),
@@ -545,15 +626,34 @@ impl Source {
             publisher_operation: publisher_operation.flatten(),
             ingress_operation_available: ingress_operation.is_some(),
             publisher_operation_available: publisher_operation.is_some(),
+            ingress_progress: session.and_then(|session| session.ingress.progress(now)),
+            publisher_progress: self.inner.publisher.progress(now),
+        };
+        if let Ok(history) = self.inner.history.try_lock() {
+            if let Some(previous) = history.back() {
+                if observation.generation == previous.generation {
+                    if let Some(progress) = observation.ingress_progress.as_mut() {
+                        progress.carry_since(previous.ingress_progress);
+                    }
+                }
+                if let Some(progress) = observation.publisher_progress.as_mut() {
+                    progress.carry_since(previous.publisher_progress);
+                }
+            }
         }
+        observation
     }
 
     pub fn history(&self) -> Vec<Observation> {
-        self.inner
-            .history
-            .try_lock()
-            .map(|history| history.iter().cloned().collect())
+        self.recent_history(nanos(self.recorder.inner.origin))
             .unwrap_or_default()
+    }
+
+    fn recent_history(&self, now: u64) -> Option<Vec<Observation>> {
+        self.inner.history.try_lock().ok().map(|mut history| {
+            expire_history(&mut history, now);
+            history.iter().cloned().collect()
+        })
     }
 
     pub fn emit(
@@ -628,13 +728,9 @@ impl Source {
         let rejection_available = last_rejection.is_some();
         let latest_rejection = last_rejection.as_deref().copied().flatten();
         drop(last_rejection);
-        let history_guard = self.inner.history.try_lock().ok();
-        let history_available = history_guard.is_some();
-        let mut history: Vec<_> = history_guard
-            .as_deref()
-            .map(|history| history.iter().cloned().collect())
-            .unwrap_or_default();
-        drop(history_guard);
+        let history = self.recent_history(now);
+        let history_available = history.is_some();
+        let mut history = history.unwrap_or_default();
         let mut trimmed = 0;
         let payload = loop {
             let payload = serde_json::json!({
@@ -645,6 +741,8 @@ impl Source {
                 "last_rejection": latest_rejection, "last_rejection_available": rejection_available,
                 "counter_layout": COUNT_NAMES, "sampled_max_ns_layout": TIMING_NAMES,
                 "batch_uncertainty_records": BATCH - 1, "publisher_scope": "source_lifetime_not_session",
+                "history_window_seconds": 120, "history_capacity": HISTORY,
+                "progress_record_bits": 61, "progress_age_basis": "first_observed_not_operation_start",
                 "current": current, "history": history, "history_trimmed": trimmed,
                 "history_available": history_available,
                 "suppressed_events": self.recorder.inner.suppressed.load(Ordering::Relaxed),
@@ -697,6 +795,16 @@ impl Source {
                 }
             }
         }
+    }
+}
+
+fn expire_history(history: &mut VecDeque<Observation>, now: u64) {
+    let cutoff = now.saturating_sub(HISTORY_WINDOW_NS);
+    while history
+        .front()
+        .is_some_and(|entry| entry.sampled_at_ns < cutoff)
+    {
+        history.pop_front();
     }
 }
 
