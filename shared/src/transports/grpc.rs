@@ -27,7 +27,7 @@ use {
             atomic::{AtomicU64, Ordering},
         },
         task::{Context, Poll, ready},
-        time::Duration,
+        time::{Duration, Instant},
     },
     thiserror::Error,
     tokio::task::JoinError,
@@ -41,8 +41,10 @@ use {
             server::{Server, TcpIncoming},
         },
     },
-    tracing::{error, info},
+    tracing::{error, info, warn},
 };
+
+mod evidence;
 
 pub mod geyser_gen {
     #![allow(clippy::clone_on_ref_ptr)]
@@ -100,6 +102,7 @@ pub struct ConfigGrpcServer {
     pub server_http2_keepalive_timeout: Option<Duration>,
     pub server_initial_connection_window_size: Option<u32>,
     pub server_initial_stream_window_size: Option<u32>,
+    pub stream_evidence: bool,
     #[serde(deserialize_with = "deserialize_x_tokens_set")]
     pub x_tokens: HashSet<Vec<u8>>,
 }
@@ -118,6 +121,7 @@ impl Default for ConfigGrpcServer {
             server_http2_keepalive_timeout: None,
             server_initial_connection_window_size: None,
             server_initial_stream_window_size: None,
+            stream_evidence: false,
             x_tokens: HashSet::new(),
         }
     }
@@ -203,6 +207,7 @@ pub struct GrpcServer<S, F1, F2> {
     subscribe_id: AtomicU64,
     on_conn_new_cb: F1,
     on_conn_drop_cb: F2,
+    evidence: Option<Arc<evidence::Recorder>>,
     version: Version<'static>,
 }
 
@@ -231,12 +236,16 @@ where
     ) -> Result<impl Future<Output = Result<(), JoinError>>, CreateServerError> {
         let (incoming, server_builder) = config.create_server_builder()?;
         info!("start server at {}", config.endpoint);
+        let evidence = config
+            .stream_evidence
+            .then(|| Arc::new(evidence::Recorder::default()));
 
         let mut service = geyser_gen::geyser_server::GeyserServer::new(Self {
             messages,
             subscribe_id: AtomicU64::new(0),
             on_conn_new_cb,
             on_conn_drop_cb,
+            evidence: evidence.clone(),
             version,
         })
         .max_decoding_message_size(config.max_decoding_message_size);
@@ -249,7 +258,7 @@ where
 
         // Spawn server
         Ok(tokio::spawn(async move {
-            if let Err(error) = server_builder
+            let server = server_builder
                 .layer(InterceptorLayer::new(move |request: Request<()>| {
                     if config.x_tokens.is_empty() {
                         Ok(request)
@@ -263,9 +272,16 @@ where
                     }
                 }))
                 .add_service(service)
-                .serve_with_incoming_shutdown(incoming, shutdown.cancelled())
-                .await
-            {
+                .serve_with_incoming_shutdown(incoming, shutdown.cancelled());
+            let result = if let Some(evidence) = evidence {
+                tokio::select! {
+                    result = server => result,
+                    () = evidence.sample() => unreachable!(),
+                }
+            } else {
+                server.await
+            };
+            if let Err(error) = result {
                 error!("server error: {error:?}")
             } else {
                 info!("shutdown")
@@ -288,7 +304,8 @@ where
         mut request: Request<Streaming<GrpcSubscribeRequest>>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
         let id = self.subscribe_id.fetch_add(1, Ordering::Relaxed);
-        info!("#{id}: new connection from {:?}", request.remote_addr());
+        let peer = request.remote_addr();
+        info!("#{id}: new connection from {peer:?}");
 
         let (replay_from_slot, filter) = match request.get_mut().message().await {
             Ok(Some(GrpcSubscribeRequest {
@@ -316,6 +333,9 @@ where
                     id,
                     self.on_conn_new_cb.clone(),  // on new conn
                     self.on_conn_drop_cb.clone(), // on drop conn
+                    self.evidence
+                        .as_ref()
+                        .and_then(|evidence| evidence.register(peer)),
                 )))
             }
             Err(SubscribeError::NotInitialized) => Err(Status::internal("not initialized")),
@@ -339,6 +359,7 @@ pub struct ReceiverStream<F2: Fn()> {
     rx: RecvStream,
     id: u64,
     on_conn_drop_cb: F2,
+    evidence: Option<evidence::Probe>,
 }
 
 impl<F2: Fn()> fmt::Debug for ReceiverStream<F2> {
@@ -348,12 +369,19 @@ impl<F2: Fn()> fmt::Debug for ReceiverStream<F2> {
 }
 
 impl<F2: Fn()> ReceiverStream<F2> {
-    fn new<F1: Fn()>(rx: RecvStream, id: u64, on_conn_new_cb: F1, on_conn_drop_cb: F2) -> Self {
+    fn new<F1: Fn()>(
+        rx: RecvStream,
+        id: u64,
+        on_conn_new_cb: F1,
+        on_conn_drop_cb: F2,
+        evidence: Option<evidence::Probe>,
+    ) -> Self {
         on_conn_new_cb();
         Self {
             rx,
             id,
             on_conn_drop_cb,
+            evidence,
         }
     }
 }
@@ -369,12 +397,26 @@ impl<F2: Fn() + Unpin> Stream for ReceiverStream<F2> {
     type Item = Result<Arc<Vec<u8>>, Status>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match ready!(self.rx.poll_next_unpin(cx)) {
+        let item = self.rx.poll_next_unpin(cx);
+        if let Some(probe) = &mut self.evidence {
+            probe.observe(&item);
+        }
+        match ready!(item) {
             Some(Ok(value)) => Poll::Ready(Some(Ok(value))),
             Some(Err(error)) => {
                 error!("#{}: failed to get message: {error}", self.id);
                 match error {
-                    RecvError::Lagged => Poll::Ready(Some(Err(Status::out_of_range("lagged")))),
+                    RecvError::Lagged => {
+                        if let Some(event) = self
+                            .evidence
+                            .as_mut()
+                            .and_then(|probe| probe.lagged(Instant::now()))
+                            && let Ok(payload) = serde_json::to_string(&event)
+                        {
+                            warn!(stream_id = self.id, stream_evidence = %payload, "upstream gRPC stream lagged");
+                        }
+                        Poll::Ready(Some(Err(Status::out_of_range("lagged"))))
+                    }
                     RecvError::Closed => Poll::Ready(Some(Err(Status::out_of_range("closed")))),
                 }
             }
@@ -475,4 +517,51 @@ fn from_decode_error(error: prost::DecodeError) -> Status {
     // Map Protobuf parse errors to an INTERNAL status code, as per
     // https://github.com/grpc/grpc/blob/master/doc/statuscodes.md
     Status::new(tonic::Code::Internal, error.to_string())
+}
+
+#[cfg(test)]
+mod stream_evidence_config_tests {
+    use {
+        super::{ConfigGrpcServer, ReceiverStream, evidence::Recorder},
+        crate::transports::RecvError,
+        futures::{StreamExt, stream},
+        std::sync::Arc,
+    };
+
+    #[test]
+    fn loopback_stream_evidence_can_be_enabled_without_changing_transport_defaults() {
+        let config: ConfigGrpcServer = serde_json::from_str(r#"{"stream_evidence":true}"#).unwrap();
+        let default = ConfigGrpcServer::default();
+        assert!(config.stream_evidence);
+        assert!(!default.stream_evidence);
+        assert_eq!(config.endpoint, default.endpoint);
+        assert_eq!(
+            config.server_initial_stream_window_size,
+            default.server_initial_stream_window_size
+        );
+        assert_eq!(
+            config.server_http2_adaptive_window,
+            default.server_http2_adaptive_window
+        );
+    }
+
+    #[tokio::test]
+    async fn opt_in_preserves_data_and_lagged_status() {
+        let recorder = Arc::new(Recorder::default());
+        for probe in [
+            None,
+            recorder.register(Some("127.0.0.1:31004".parse().unwrap())),
+        ] {
+            let message = Arc::new(vec![1, 2, 3]);
+            let source = stream::iter([Ok(Arc::clone(&message)), Err(RecvError::Lagged)]);
+            let mut receiver = ReceiverStream::new(source.boxed(), 0, || {}, || {}, probe);
+            assert!(Arc::ptr_eq(
+                &receiver.next().await.unwrap().unwrap(),
+                &message
+            ));
+            let status = receiver.next().await.unwrap().unwrap_err();
+            assert_eq!(status.code(), tonic::Code::OutOfRange);
+            assert_eq!(status.message(), "lagged");
+        }
+    }
 }

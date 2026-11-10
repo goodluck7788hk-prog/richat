@@ -31,6 +31,24 @@ Reader IDs are process-local, not daemon subscription IDs or shared transport ID
 There is no new per-message callback instrumentation. Limits are one event per
 reader per second and 16 globally per second; original error logs remain intact.
 
+The plugin's gRPC configuration can also opt into `"stream_evidence": true`.
+This is off by default and instruments at most eight active loopback streams.
+It keeps local poll, Pending, yielded-message and yielded-byte counters,
+publishes them every 256 polls, and samples published counters once per second
+into at most 121 observations covering no more than 120 seconds. Normal polls
+do not read the clock, allocate, lock or log. Each lagged event includes an exact
+terminal count, the connection's loopback peer port and transport stream ID,
+plus history if available. At most one evidence event per server per second is
+emitted. Original lagged errors and ring snapshots are unchanged.
+
+Historical counters can lag by up to 255 polls and their independent atomic
+reads are not a transactional snapshot. Yielded bytes are pre-transport bytes,
+not TCP/H2 bytes sent or acknowledged. A quiet interval can reflect batching,
+transport backpressure or scheduling; compare it against ring progress,
+receiver history and contemporaneous OS data. The sampler runs on the existing
+server runtime, so stalls can also leave sampling gaps. No H2 credits, headers
+or payloads are collected.
+
 ## Daemon evidence and cost
 
 When enabled, ingress and publisher keep task-local counts and publish atomic

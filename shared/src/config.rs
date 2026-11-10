@@ -63,13 +63,40 @@ where
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(try_from = "ConfigTokioFields")]
 pub struct ConfigTokio {
     /// Number of worker threads in Tokio runtime
     pub worker_threads: Option<usize>,
     /// Threads affinity
-    #[serde(deserialize_with = "deserialize_affinity")]
     pub affinity: Option<Vec<usize>>,
+    pub affinity_absolute: Option<Vec<usize>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct ConfigTokioFields {
+    worker_threads: Option<usize>,
+    affinity: Option<String>,
+    affinity_absolute: Option<String>,
+}
+
+impl TryFrom<ConfigTokioFields> for ConfigTokio {
+    type Error = String;
+
+    fn try_from(fields: ConfigTokioFields) -> Result<Self, Self::Error> {
+        if fields.affinity.is_some() && fields.affinity_absolute.is_some() {
+            return Err("affinity and affinity_absolute are mutually exclusive".to_owned());
+        }
+        Ok(Self {
+            worker_threads: fields.worker_threads,
+            affinity: fields.affinity.as_deref().map(parse_taskset).transpose()?,
+            affinity_absolute: fields
+                .affinity_absolute
+                .as_deref()
+                .map(parse_absolute_taskset)
+                .transpose()?,
+        })
+    }
 }
 
 impl ConfigTokio {
@@ -81,7 +108,22 @@ impl ConfigTokio {
         if let Some(worker_threads) = self.worker_threads {
             builder.worker_threads(worker_threads);
         }
-        if let Some(cpus) = self.affinity.clone() {
+        if let Some(cpus) = self.affinity_absolute {
+            if self.affinity.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "affinity and affinity_absolute are mutually exclusive",
+                ));
+            }
+            let probe_cpus = cpus.clone();
+            std::thread::Builder::new()
+                .spawn(move || set_absolute_affinity(&probe_cpus))?
+                .join()
+                .map_err(|_| io::Error::other("absolute CPU affinity probe panicked"))??;
+            builder.on_thread_start(move || {
+                set_absolute_affinity(&cpus).expect("failed to set absolute worker affinity")
+            });
+        } else if let Some(cpus) = self.affinity {
             builder.on_thread_start(move || {
                 affinity_linux::set_thread_affinity(cpus.iter().copied())
                     .expect("failed to set affinity")
@@ -96,6 +138,35 @@ impl ConfigTokio {
             .enable_all()
             .build()
     }
+}
+
+const ABSOLUTE_CPU_LIMIT: usize = 1024;
+
+fn set_absolute_affinity(cpus: &[usize]) -> io::Result<()> {
+    if !cfg!(target_os = "linux") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "absolute CPU affinity requires Linux",
+        ));
+    }
+    if cpus.is_empty() || cpus.iter().any(|&cpu| cpu >= ABSOLUTE_CPU_LIMIT) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid CPU mask",
+        ));
+    }
+    affinity_linux::set_thread_affinity(cpus.iter().copied())
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let actual = affinity_linux::get_thread_affinity()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    if actual.is_none_or(|actual| {
+        actual.len() != cpus.len() || !cpus.iter().all(|cpu| actual.contains(cpu))
+    }) {
+        return Err(io::Error::other(format!(
+            "kernel did not apply the complete absolute CPU mask {cpus:?}"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -330,37 +401,9 @@ where
 }
 
 pub fn parse_taskset(taskset: &str) -> Result<Vec<usize>, String> {
-    let re = Regex::new(r"^(\d+)(?:-(\d+)(?::(\d+))?)?$").expect("valid regex");
-    let mut set = HashSet::new();
-    for cpulist in taskset.split(',') {
-        let Some(caps) = re.captures(cpulist) else {
-            return Err(format!("invalid cpulist: {cpulist}"));
-        };
-
-        let start = caps
-            .get(1)
-            .and_then(|m| m.as_str().parse().ok())
-            .expect("valid regex");
-        let end = caps
-            .get(2)
-            .and_then(|m| m.as_str().parse().ok())
-            .unwrap_or(start);
-        let step = caps
-            .get(3)
-            .and_then(|m| m.as_str().parse().ok())
-            .unwrap_or(1);
-
-        for cpu in (start..=end).step_by(step) {
-            set.insert(cpu);
-        }
-    }
-
-    let mut vec = set.into_iter().collect::<Vec<usize>>();
-    vec.sort();
-
-    if !vec.is_empty()
-        && let Some(cores) = affinity_linux::get_thread_affinity()
-            .map_err(|error| format!("failed to get allowed cpus: {error:?}"))?
+    let mut vec = parse_absolute_taskset(taskset)?;
+    if let Some(cores) = affinity_linux::get_thread_affinity()
+        .map_err(|error| format!("failed to get allowed cpus: {error:?}"))?
     {
         let mut cores = cores.into_iter().collect::<Vec<_>>();
         cores.sort();
@@ -376,6 +419,91 @@ pub fn parse_taskset(taskset: &str) -> Result<Vec<usize>, String> {
             }
         }
     }
+    Ok(vec)
+}
+
+fn parse_absolute_taskset(taskset: &str) -> Result<Vec<usize>, String> {
+    let re = Regex::new(r"^(\d+)(?:-(\d+)(?::(\d+))?)?$").expect("valid regex");
+    let mut set = HashSet::new();
+    for cpulist in taskset.split(',') {
+        let Some(caps) = re.captures(cpulist) else {
+            return Err(format!("invalid cpulist: {cpulist}"));
+        };
+
+        let number = |index| {
+            caps.get(index)
+                .map(|value| value.as_str().parse::<usize>())
+                .transpose()
+                .map_err(|_| format!("invalid cpulist: {cpulist}"))
+        };
+        let start = number(1)?.expect("required start");
+        let end = number(2)?.unwrap_or(start);
+        let step = number(3)?.unwrap_or(1);
+        if end < start || end >= ABSOLUTE_CPU_LIMIT || step == 0 {
+            return Err(format!("invalid cpulist: {cpulist}"));
+        }
+
+        for cpu in (start..=end).step_by(step) {
+            set.insert(cpu);
+        }
+    }
+
+    let mut vec = set.into_iter().collect::<Vec<usize>>();
+    vec.sort();
 
     Ok(vec)
+}
+
+#[cfg(test)]
+mod cpu_affinity_tests {
+    use super::ConfigTokio;
+
+    #[test]
+    fn absolute_ids_do_not_use_the_callers_relative_cpu_list() {
+        let config: ConfigTokio =
+            json5::from_str(r#"{worker_threads: 24, affinity_absolute: "24-27"}"#).unwrap();
+        assert_eq!(config.worker_threads, Some(24));
+        assert_eq!(config.affinity_absolute, Some(vec![24, 25, 26, 27]));
+        assert_eq!(config.affinity, None);
+    }
+
+    #[test]
+    fn invalid_absolute_masks_and_conflicting_modes_fail_at_parse_time() {
+        for value in ["", "27-24", "24-27:0", "1024", "18446744073709551616"] {
+            let config = format!(r#"{{affinity_absolute: "{value}"}}"#);
+            assert!(json5::from_str::<ConfigTokio>(&config).is_err(), "{value}");
+        }
+        assert!(
+            json5::from_str::<ConfigTokio>(r#"{affinity: "0", affinity_absolute: "24-27"}"#)
+                .is_err()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn absolute_workers_can_widen_their_inherited_mask_without_moving_the_caller() {
+        let allowed = affinity_linux::get_thread_affinity().unwrap().unwrap();
+        let mut allowed = allowed.into_iter();
+        let first = allowed.next().unwrap();
+        let Some(other) = allowed.next() else {
+            return;
+        };
+        std::thread::spawn(move || {
+            affinity_linux::set_thread_affinity([first].into_iter()).unwrap();
+            let config: ConfigTokio = json5::from_str(&format!(
+                r#"{{worker_threads: 1, affinity_absolute: "{other}"}}"#
+            ))
+            .unwrap();
+            let runtime = config.build_runtime("testAffinity").unwrap();
+            let worker =
+                runtime.spawn(async { affinity_linux::get_thread_affinity().unwrap().unwrap() });
+            assert_eq!(runtime.block_on(worker).unwrap(), [other].into());
+            assert_eq!(
+                affinity_linux::get_thread_affinity().unwrap().unwrap(),
+                [first].into()
+            );
+        })
+        .join()
+        .unwrap();
+    }
 }
