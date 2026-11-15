@@ -252,7 +252,7 @@ fn run_scenario(scenario: Scenario) -> anyhow::Result<()> {
         let source: ConfigChannelSource = serde_json::from_str(&source_json)?;
         let (subscription, general) = SubscriptionConfig::new(source);
         let receiver = Subscription::subscribe("ingress-progress", subscription, &general, None, None).await?;
-        let sampler_receiver = receiver.clone();
+        let sampler_receiver = receiver.rx.clone();
         let sampler_stop = stop.clone();
         let sampler_progress = progress.clone();
         sampler = Some(thread::spawn(move || {
@@ -305,7 +305,7 @@ fn run_scenario(scenario: Scenario) -> anyhow::Result<()> {
         }));
         timeout(Duration::from_secs(35), async {
             if scenario.fill_fifo {
-                while receiver.len() != scenario.fifo {
+                while receiver.rx.len() != scenario.fifo {
                     sleep(Duration::from_millis(1)).await;
                 }
                 let before = progress.plugin_polled.load(Ordering::Relaxed);
@@ -313,8 +313,8 @@ fn run_scenario(scenario: Scenario) -> anyhow::Result<()> {
                 let buffered = progress.plugin_polled.load(Ordering::Relaxed);
                 sleep(Duration::from_millis(100)).await;
                 let plateau = progress.plugin_polled.load(Ordering::Relaxed);
-                eprintln!("calibration: full FIFO={}, plugin polls {} -> {} -> {}, produced={}", receiver.len(), before, buffered, plateau, progress.produced.load(Ordering::Relaxed));
-                ensure!(receiver.len() == scenario.fifo);
+                eprintln!("calibration: full FIFO={}, plugin polls {} -> {} -> {}, produced={}", receiver.rx.len(), before, buffered, plateau, progress.produced.load(Ordering::Relaxed));
+                ensure!(receiver.rx.len() == scenario.fifo);
                 ensure!(buffered == plateau, "HTTP/2 send side did not reach its backpressure plateau");
                 ensure!(progress.produced.load(Ordering::Relaxed) > plateau, "no unpolled input remained during calibration");
             }

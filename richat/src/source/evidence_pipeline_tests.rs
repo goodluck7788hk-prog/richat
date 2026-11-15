@@ -199,8 +199,8 @@ fn replay_evidence_retains_only_known_numeric_bounds_not_raw_status_text() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn characterize_idle_source_task_retention_after_subscription_drop() {
-    for enabled in [false, true] {
+async fn dropping_idle_subscription_closes_upstream_with_or_without_evidence() {
+    for (enabled, reconnect) in [(false, false), (false, true), (true, false), (true, true)] {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let shutdown = CancellationToken::new();
         let _guard = shutdown.clone().drop_guard();
@@ -238,7 +238,14 @@ async fn characterize_idle_source_task_retention_after_subscription_drop() {
         .await
         .unwrap();
         let task = tokio::spawn(server);
-        let config = config(format!("http://{address}"), MessageParserEncoding::Prost);
+        let mut config = config(format!("http://{address}"), MessageParserEncoding::Prost);
+        if !reconnect {
+            for source in &mut config.sources {
+                if let ConfigChannelSource::Grpc { general, .. } = source {
+                    general.reconnect = None;
+                }
+            }
+        }
         let (mut messages, _) = Messages::new(
             MessageParserEncoding::Prost,
             config.config,
@@ -266,7 +273,7 @@ async fn characterize_idle_source_task_retention_after_subscription_drop() {
             0,
             "removed subscription retained its diagnostic registration"
         );
-        let closed_on_drop = timeout(Duration::from_millis(100), async {
+        let closed_on_drop = timeout(Duration::from_secs(2), async {
             while active.load(std::sync::atomic::Ordering::SeqCst) != 0 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
@@ -280,8 +287,8 @@ async fn characterize_idle_source_task_retention_after_subscription_drop() {
             .unwrap()
             .unwrap();
         assert!(
-            !closed_on_drop,
-            "characterization changed: revisit the outstanding idle-source task investigation"
+            closed_on_drop,
+            "idle source task leaked: evidence={enabled}, reconnect={reconnect}"
         );
     }
 }

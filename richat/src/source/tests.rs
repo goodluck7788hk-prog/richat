@@ -46,6 +46,9 @@ mod ingress_progress;
 #[path = "incident_20261107_tests.rs"]
 mod incident_20261107;
 
+#[path = "lifecycle_tests.rs"]
+mod lifecycle;
+
 #[derive(Clone)]
 struct ReplayUpstream {
     batches: Arc<Mutex<VecDeque<Vec<SubscribeUpdate>>>>,

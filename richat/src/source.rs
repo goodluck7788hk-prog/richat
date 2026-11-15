@@ -222,6 +222,27 @@ impl Backoff {
 
 type SubscriptionMessage = Result<(&'static str, Message), ReceiveError>;
 
+struct SourceReceiver {
+    rx: kanal::AsyncReceiver<SubscriptionMessage>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl SourceReceiver {
+    #[inline]
+    fn recv(&self) -> kanal::ReceiveFuture<'_, SubscriptionMessage> {
+        self.rx.recv()
+    }
+}
+
+impl Drop for SourceReceiver {
+    fn drop(&mut self) {
+        // Closing the FIFO alone cannot wake a task waiting on a silent upstream.
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
 pub type PreparedReloadResult = anyhow::Result<(Vec<&'static str>, Vec<Subscription>)>;
 
 pub struct Subscription {
@@ -309,14 +330,13 @@ impl Subscription {
     ) -> BoxStream<'static, SubscriptionMessage>
     where
         Subscribe: Fn(Option<Slot>) -> SubscribeFuture + Send + 'static,
-        SubscribeFuture: Future<Output = Result<kanal::AsyncReceiver<SubscriptionMessage>, SubscribeError>>
-            + Send,
+        SubscribeFuture: Future<Output = Result<SourceReceiver, SubscribeError>> + Send,
     {
         struct State<Subscribe> {
             backoff: Backoff,
             replay: GlobalReplayFromSlot,
             subscribe: Subscribe,
-            stream: Option<(kanal::AsyncReceiver<SubscriptionMessage>, Option<Slot>)>,
+            stream: Option<(SourceReceiver, Option<Slot>)>,
         }
 
         try_unfold(
@@ -394,7 +414,7 @@ impl Subscription {
         general: &ConfigChannelSourceGeneral,
         idle_timeout: Option<Duration>,
         replay_from_slot: Option<Slot>,
-    ) -> Result<kanal::AsyncReceiver<SubscriptionMessage>, SubscribeError> {
+    ) -> Result<SourceReceiver, SubscribeError> {
         Self::subscribe_instrumented(name, config, general, idle_timeout, replay_from_slot, None)
             .await
     }
@@ -406,11 +426,12 @@ impl Subscription {
         idle_timeout: Option<Duration>,
         replay_from_slot: Option<Slot>,
         evidence: Option<Source>,
-    ) -> Result<kanal::AsyncReceiver<SubscriptionMessage>, SubscribeError> {
+    ) -> Result<SourceReceiver, SubscribeError> {
         let (tx, rx) = kanal::bounded_async(general.channel_size);
         let mut probe = evidence
             .as_ref()
             .map(|evidence| evidence.ingress(replay_from_slot));
+        let mut grpc_connection = None;
 
         let stream_result: Result<_, SubscribeError> = async {
             let stream = match config {
@@ -448,7 +469,7 @@ impl Subscription {
                 }
                 SubscriptionConfig::Grpc { source, config } => {
                     let mut connection = config.connect().await.map_err(ConnectError::Grpc)?;
-                    match source {
+                    let stream = match source {
                         ConfigGrpcClientSource::DragonsMouth => {
                             let version = connection
                                 .get_version()
@@ -472,7 +493,9 @@ impl Subscription {
                             })
                             .await?
                             .boxed(),
-                    }
+                    };
+                    grpc_connection = Some(connection);
+                    stream
                 }
             };
             Ok(Some(stream))
@@ -480,7 +503,7 @@ impl Subscription {
         .await;
         let mut stream = match stream_result {
             Ok(Some(stream)) => stream,
-            Ok(None) => return Ok(rx),
+            Ok(None) => return Ok(SourceReceiver { rx, task: None }),
             Err(error) => {
                 if let Some(probe) = probe.as_mut() {
                     probe.flush();
@@ -504,7 +527,10 @@ impl Subscription {
 
         let parser = general.parser;
         let evidence = evidence.as_ref().map(Source::downgrade);
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
+            // The response stream alone does not keep configured idle H2 PINGs
+            // active. One client per source, released on task exit or abortion.
+            let _connection = grpc_connection;
             loop {
                 let sampled = probe.as_ref().is_some_and(Writer::sample_due);
                 if let Some(probe) = probe.as_ref() {
@@ -686,7 +712,10 @@ impl Subscription {
             }
         });
 
-        Ok(rx)
+        Ok(SourceReceiver {
+            rx,
+            task: Some(task),
+        })
     }
 
     const fn create_richat_filter(disable_accounts: bool) -> Option<RichatFilter> {

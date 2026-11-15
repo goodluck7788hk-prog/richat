@@ -212,11 +212,11 @@ async fn sampled_publication_remains_visible_with_the_same_unfilled_fifo() {
 }
 
 #[derive(Default, Debug)]
-struct WireProgress {
+pub(super) struct WireProgress {
     initial_stream_window: Mutex<Option<u32>>,
     largest_stream_window: AtomicUsize,
-    pings: AtomicUsize,
-    ping_acks: AtomicUsize,
+    pub(super) pings: AtomicUsize,
+    pub(super) ping_acks: AtomicUsize,
     window_updates: AtomicUsize,
     data_bytes: AtomicUsize,
 }
@@ -272,7 +272,7 @@ async fn relay_frames(
     }
 }
 
-async fn relay_connection(
+pub(super) async fn relay_connection(
     listener: AsyncTcpListener,
     upstream: std::net::SocketAddr,
     client_progress: Arc<WireProgress>,

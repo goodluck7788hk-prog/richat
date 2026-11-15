@@ -368,7 +368,10 @@ async fn actual_parsed_data_resets_accumulated_backoff() {
                     .send(Err(richat_client::error::ReceiveError::Lagged.into()))
                     .await
                     .unwrap();
-                Ok(receiver)
+                Ok(SourceReceiver {
+                    rx: receiver,
+                    task: None,
+                })
             }
         },
     );
