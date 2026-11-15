@@ -339,6 +339,10 @@ where
                 )))
             }
             Err(SubscribeError::NotInitialized) => Err(Status::internal("not initialized")),
+            Err(error @ SubscribeError::SlotNotReady { .. }) => {
+                // Existing consumers retry Unavailable with the same checkpoint/backoff.
+                Err(Status::unavailable(error.to_string()))
+            }
             Err(SubscribeError::SlotNotAvailable { first_available }) => Err(
                 Status::invalid_argument(format!("first available slot: {first_available}")),
             ),

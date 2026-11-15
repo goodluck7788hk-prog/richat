@@ -49,6 +49,9 @@ mod incident_20261107;
 #[path = "lifecycle_tests.rs"]
 mod lifecycle;
 
+#[path = "future_replay_tests.rs"]
+mod future_replay;
+
 #[derive(Clone)]
 struct ReplayUpstream {
     batches: Arc<Mutex<VecDeque<Vec<SubscribeUpdate>>>>,

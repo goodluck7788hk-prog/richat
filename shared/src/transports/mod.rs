@@ -32,6 +32,8 @@ pub enum RecvError {
 pub enum SubscribeError {
     #[error("channel is not initialized yet")]
     NotInitialized,
+    #[error("slot {slot} is not ready yet; latest observed slot: {last_observed}")]
+    SlotNotReady { slot: Slot, last_observed: Slot },
     #[error("only available from slot {first_available}")]
     SlotNotAvailable { first_available: Slot },
 }

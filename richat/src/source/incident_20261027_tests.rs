@@ -111,10 +111,8 @@ async fn gap_checkpoint_is_fatal_even_with_history_on_both_sides() {
     rejected_checkpoint(&[100, 102, 103], 100, 64).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn future_checkpoint_is_fatal_without_any_evicted_history() {
-    rejected_checkpoint(&[100], 100, 64).await;
-}
+// Future checkpoints are temporary; real producer-restart regressions live in
+// future_replay_tests.rs. Gap/expired checkpoints below remain fatal.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_checkpoint_is_distinct_from_a_gap_or_future_checkpoint() {

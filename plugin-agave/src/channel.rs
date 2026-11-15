@@ -55,6 +55,7 @@ impl Sender {
                 head: max_messages as u64 + 1,
                 tail: max_messages as u64,
                 slots: BTreeMap::new(),
+                max_observed_slot: 0,
                 bytes_total: 0,
                 bytes_max: config.max_bytes,
                 wakers: SmallVec::new(),
@@ -148,11 +149,21 @@ impl Sender {
         // update slots info
         let slot = message.get_slot();
         let head = state.tail;
-        let entry = state.slots.entry(slot).or_insert_with(|| SlotInfo {
-            head,
-            parent_slot: None,
-            confirmed: false,
-            finalized: false,
+        let State {
+            slots,
+            max_observed_slot,
+            ..
+        } = &mut **state;
+        let entry = slots.entry(slot).or_insert_with(|| {
+            // Retained slots can regress after eviction and out-of-order callbacks.
+            // Update only on the existing new-slot path, not for every message.
+            *max_observed_slot = (*max_observed_slot).max(slot);
+            SlotInfo {
+                head,
+                parent_slot: None,
+                confirmed: false,
+                finalized: false,
+            }
         });
         if let ProtobufMessage::Slot { parent, status, .. } = &message {
             if let Some(parent) = parent {
@@ -260,9 +271,15 @@ impl Subscribe for Sender {
                 Some(entry) => entry.head,
                 None => {
                     let error = match state.slots.first_key_value() {
-                        Some((key, _)) => SubscribeError::SlotNotAvailable {
-                            first_available: *key,
+                        // A restarted producer may still be replaying below the consumer's
+                        // checkpoint. Do not declare that history permanently unavailable.
+                        Some(_) if slot > state.max_observed_slot => SubscribeError::SlotNotReady {
+                            slot,
+                            last_observed: state.max_observed_slot,
                         },
+                        Some((&first_available, _)) => {
+                            SubscribeError::SlotNotAvailable { first_available }
+                        }
                         None => SubscribeError::NotInitialized,
                     };
                     let evidence = ErrorEvidence::replay(&shared, &state, slot);
@@ -463,6 +480,7 @@ struct State {
     head: u64,
     tail: u64,
     slots: BTreeMap<Slot, SlotInfo>,
+    max_observed_slot: Slot,
     bytes_total: usize,
     bytes_max: usize,
     wakers: SmallVec<[Waker; 16]>,

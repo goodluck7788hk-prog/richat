@@ -423,7 +423,9 @@ impl QuicServer {
                     )),
                 )
             }
-            Err(SubscribeError::NotInitialized) => {
+            // Keep the existing retryable wire code understood by older clients.
+            // Future replay is temporarily unready, never SLOT_NOT_AVAILABLE.
+            Err(SubscribeError::NotInitialized | SubscribeError::SlotNotReady { .. }) => {
                 let msg = QuicSubscribeResponse {
                     error: Some(QuicSubscribeResponseError::NotInitialized as i32),
                     version,

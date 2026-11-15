@@ -575,12 +575,19 @@ fn error_evidence_distinguishes_real_failures_and_bounds_reentrant_logging() {
             (11, "numeric_gap"),
             (u64::MAX, "future"),
         ] {
-            assert!(matches!(
-                sender.subscribe(Some(requested), None),
-                Err(SubscribeError::SlotNotAvailable {
-                    first_available: 10
-                })
-            ));
+            let refusal = sender.subscribe(Some(requested), None).err().unwrap();
+            if reason == "future" {
+                assert!(
+                    matches!(refusal, SubscribeError::SlotNotReady { slot, last_observed: 12 } if slot == requested)
+                );
+            } else {
+                assert!(matches!(
+                    refusal,
+                    SubscribeError::SlotNotAvailable {
+                        first_available: 10
+                    }
+                ));
+            }
             let records = observer.records.lock().unwrap();
             let output = records.last().expect("replay refusal evidence");
             let fields = evidence_fields(output);
@@ -658,4 +665,72 @@ fn error_evidence_distinguishes_real_failures_and_bounds_reentrant_logging() {
         emitted <= maximum_records,
         "global error-path output was not bounded: {emitted}"
     );
+}
+
+#[test]
+fn future_replay_waits_without_skipping_the_requested_slot() {
+    let sender = sender(16, 1_048_576);
+    push_slot(&sender, 100);
+    for requested in [101, u64::MAX] {
+        let error = sender.subscribe(Some(requested), None).err().unwrap();
+        assert!(
+            !matches!(error, SubscribeError::SlotNotAvailable { .. }),
+            "future replay is temporary, not missing history: {error}"
+        );
+    }
+    push_slot(&sender, 101);
+    push_slot(&sender, 101);
+    push_slot(&sender, 102);
+    let mut stream = sender.subscribe(Some(101), None).unwrap();
+    for slot in [101, 101, 102] {
+        assert_eq!(poll_slot(&mut stream), Poll::Ready(Some(Ok(slot))));
+    }
+    assert_eq!(poll_slot(&mut stream), Poll::Pending);
+}
+
+#[test]
+fn future_replay_that_becomes_a_gap_or_is_evicted_is_rejected() {
+    for (capacity, published, first) in [(16, vec![102], 100), (2, vec![101, 102, 103], 102)] {
+        let sender = sender(capacity, 1_048_576);
+        push_slot(&sender, 100);
+        assert!(!matches!(
+            sender.subscribe(Some(101), None),
+            Err(SubscribeError::SlotNotAvailable { .. })
+        ));
+        for slot in published {
+            push_slot(&sender, slot);
+        }
+        assert!(matches!(
+            sender.subscribe(Some(101), None),
+            Err(SubscribeError::SlotNotAvailable { first_available }) if first_available == first
+        ));
+    }
+}
+
+#[test]
+fn future_replay_nonmonotonic_eviction_cannot_become_future_again() {
+    let sender = sender(2, 1_048_576);
+    for slot in [100, 101, 99, 100, 100] {
+        push_slot(&sender, slot);
+    }
+    assert_eq!(
+        sender
+            .shared
+            .state_lock()
+            .slots
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![100]
+    );
+    assert!(matches!(
+        sender.subscribe(Some(101), None),
+        Err(SubscribeError::SlotNotAvailable {
+            first_available: 100
+        })
+    ));
+    assert!(matches!(
+        sender.subscribe(Some(102), None),
+        Err(SubscribeError::SlotNotReady { .. })
+    ));
 }
