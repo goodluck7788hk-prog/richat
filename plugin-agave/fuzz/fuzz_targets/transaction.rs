@@ -489,6 +489,9 @@ enum FuzzRewardType {
     Rent,
     Staking,
     Voting,
+    DeactivatedStake = 5,
+    VatDebit = 6,
+    BlockRevenueSharing = 7,
 }
 
 impl From<FuzzRewardType> for RewardType {
@@ -498,6 +501,9 @@ impl From<FuzzRewardType> for RewardType {
             FuzzRewardType::Rent => RewardType::Rent,
             FuzzRewardType::Staking => RewardType::Staking,
             FuzzRewardType::Voting => RewardType::Voting,
+            FuzzRewardType::DeactivatedStake => RewardType::DeactivatedStake,
+            FuzzRewardType::VatDebit => RewardType::VATDebit,
+            FuzzRewardType::BlockRevenueSharing => RewardType::BlockRevenueSharing,
         }
     }
 }

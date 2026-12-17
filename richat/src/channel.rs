@@ -32,6 +32,7 @@ use {
         },
         fmt,
         hash::{BuildHasher, Hash, Hasher},
+        ops::Bound,
         path::PathBuf,
         pin::Pin,
         sync::{
@@ -374,14 +375,25 @@ impl Messages {
             {
                 slot_finalized = finalized_slot;
                 recovered_sources.retain(|slot, _| *slot > finalized_slot);
-                let Some(replay_index) = slots.get(&(finalized_slot + 1)).map(|item| item.head)
+                let Some(checkpoint) = finalized_slot
+                    .checked_add(1)
+                    .filter(|slot| slots.contains_key(slot))
                 else {
                     anyhow::bail!("failed to get replay index to load messages");
                 };
+                // A later unfinished slot may have arrived before the checkpoint.
+                // Recover its prefix too, so it cannot reopen as complete in RAM.
+                let replay_index = slots
+                    .range(checkpoint..)
+                    .map(|(_, item)| item.head)
+                    .min()
+                    .expect("checkpoint exists");
                 for chunk_result in storage.read_messages_from_index(replay_index, self.parser) {
                     let mut chunk = chunk_result?;
                     for result in &mut chunk {
                         let (msg_index, msg) = result?;
+                        // Finalizations and late footers still occupy journal indices.
+                        index = msg_index + 1;
                         if msg.slot() <= finalized_slot {
                             continue;
                         }
@@ -399,10 +411,9 @@ impl Messages {
                         };
                         let messages = replay.messages.get_or_insert_default();
                         messages.insert(msg.get_id(hasher.build_hasher()));
-                        index = msg_index + 1;
                     }
                 }
-                replay_from_slot = Some(finalized_slot + 1);
+                replay_from_slot = Some(checkpoint);
             } else {
                 anyhow::ensure!(slots.is_empty(), "no finalized slot in existed db");
             }
@@ -489,63 +500,57 @@ impl Messages {
         commitment: CommitmentLevel,
         replay_from_slot: Option<Slot>,
     ) -> Result<IndexLocation, String> {
-        if let Some(replay_from_slot) = replay_from_slot {
-            if commitment == CommitmentLevel::Processed {
-                if let Some(index) =
-                    self.replay_info
-                        .as_deref()
-                        .map(mutex_lock)
-                        .and_then(|replay| {
-                            replay
-                                .get(&replay_from_slot)
-                                .filter(|info| info.messages.is_some())
-                                .map(|info| info.head)
-                        })
-                {
-                    return Ok(IndexLocation::Storage(index));
-                }
-                if let Some(index) = self
-                    .get_shared(commitment)
-                    .slots_lock()
-                    .get(&replay_from_slot)
-                    .filter(|info| info.complete)
-                    .map(|obj| obj.head)
-                {
-                    Ok(IndexLocation::Memory(index))
-                } else if let Some(index) = self
-                    .replay_info
-                    .as_deref()
-                    .map(mutex_lock)
-                    .and_then(|replay| replay.get(&replay_from_slot).map(|obj| obj.head))
-                {
-                    Ok(IndexLocation::Storage(index))
-                } else {
-                    Err(format!(
-                        "failed to get replay position for slot {replay_from_slot}"
-                    ))
-                }
-            } else {
-                Err("replay `from_slot` available only for `processed` commitment".to_owned())
+        let Some(slot) = replay_from_slot else {
+            return Ok(IndexLocation::Memory(self.get_next_index(commitment)));
+        };
+        if commitment != CommitmentLevel::Processed {
+            return Err("replay `from_slot` available only for `processed` commitment".to_owned());
+        }
+        let mut location = self
+            .shared_processed
+            .slots_lock()
+            .complete_head(slot)
+            .map(IndexLocation::Memory);
+        if let (Some(storage), Some(replay)) = (&self.storage, self.replay_info.as_deref()) {
+            // Recovered identities always require their original journal prefix.
+            // Drop the sender lock before querying the writer's catalog.
+            let expected = mutex_lock(replay)
+                .get(&slot)
+                .filter(|info| info.messages.is_some() || location.is_none())
+                .map(|info| info.head);
+            if let Some(head) = expected {
+                location = (storage.first_slot_head(slot..=slot) == Some((slot, head)))
+                    .then_some(IndexLocation::Storage(head));
             }
-        } else {
-            let index = self.get_next_index(commitment);
-            Ok(IndexLocation::Memory(index))
+        }
+        location.ok_or_else(|| format!("failed to get replay position for slot {slot}"))
+    }
+
+    // Sender bookkeeping exists even without storage and can lead the async
+    // writer on both inserts and trims. Only advertise matching committed heads.
+    fn first_retained_storage_slot(&self) -> Option<Slot> {
+        let storage = self.storage.as_ref()?;
+        let replay = self.replay_info.as_deref()?;
+        let mut start = Bound::Unbounded;
+        loop {
+            let (slot, head) = storage.first_slot_head((start, Bound::Unbounded))?;
+            let retained = mutex_lock(replay);
+            let (&next, info) = retained.range(slot..).next()?;
+            // Seek past a trimmed range in one step. Never hold both locks.
+            if next > slot {
+                start = Bound::Included(next);
+            } else if info.head != head {
+                start = Bound::Excluded(slot);
+            } else {
+                return Some(slot);
+            }
         }
     }
 
     pub fn get_first_available_slot(&self) -> Option<Slot> {
-        let slot_replay = self
-            .replay_info
-            .as_deref()
-            .map(mutex_lock)
-            .and_then(|replay| replay.first_key_value().map(|(slot, _info)| *slot));
+        let slot_replay = self.first_retained_storage_slot();
 
-        let slot_processed = self
-            .shared_processed
-            .slots_lock()
-            .iter()
-            .find(|(_, info)| info.complete)
-            .map(|(slot, _head)| *slot);
+        let slot_processed = self.shared_processed.slots_lock().first_available();
 
         match (slot_replay, slot_processed) {
             (Some(slot_replay), Some(slot_processed)) => Some(slot_replay.min(slot_processed)),
@@ -575,25 +580,19 @@ impl Subscribe for Messages {
         replay_from_slot: Option<Slot>,
         filter: Option<RichatFilter>,
     ) -> Result<RecvStream, SubscribeError> {
-        let head = if let Some(replay_from_slot) = replay_from_slot {
+        let head = if let Some(slot) = replay_from_slot {
             let state = self.shared_processed.slots_lock();
-            match state.get(&replay_from_slot) {
-                Some(obj) if obj.complete => obj.head,
-                _ => {
-                    return Err(
-                        match state
-                            .iter()
-                            .find(|(_, info)| info.complete)
-                            .map(|(slot, _)| *slot)
-                        {
-                            Some(first_available) => {
-                                SubscribeError::SlotNotAvailable { first_available }
-                            }
-                            None => SubscribeError::NotInitialized,
-                        },
-                    );
-                }
-            }
+            state
+                .complete_head(slot)
+                .ok_or_else(|| match state.first_available() {
+                    Some(first_available) => SubscribeError::SlotNotAvailable { first_available },
+                    None if state.evicted_through.is_some_and(|last| slot <= last)
+                        || state.heads.contains_key(&slot) =>
+                    {
+                        SubscribeError::SlotEvicted { slot }
+                    }
+                    None => SubscribeError::NotInitialized,
+                })?
         } else {
             self.get_next_index(CommitmentLevel::Processed)
         };
@@ -710,7 +709,7 @@ impl Sender {
             return Ok(());
         }
         if late_footer
-            && (!self.processed.shared.slots_lock().contains_key(&slot)
+            && (!self.processed.shared.slots_lock().heads.contains_key(&slot)
                 || !self
                     .slots
                     .get(&slot)
@@ -850,6 +849,8 @@ impl Sender {
         let mut transient_replay = ReplayInfo::new(self.index);
         let (replay, replay_inserted) = if persist_message {
             match replay_lock.entry(slot) {
+                // An account waiting for its transaction has no journal head yet.
+                BTreeMapEntry::Vacant(_) if messages.is_empty() => return Ok(()),
                 BTreeMapEntry::Vacant(entry) => (entry.insert(ReplayInfo::new(self.index)), true),
                 BTreeMapEntry::Occupied(entry) => (entry.into_mut(), false),
             }
@@ -867,7 +868,10 @@ impl Sender {
 
             let mut slot_init = false;
             let slot_info = self.slots.entry(slot).or_insert_with(|| {
-                slot_init = true;
+                // Rebuilding assembly after recovery must never initialize a
+                // second disk head, even if retention already trimmed the first.
+                slot_init =
+                    self.storage.is_some() && !self.processed.incomplete_slots.contains(&slot);
                 SlotInfo::new(slot, self.index)
             });
             if slot_info.source.is_none() {
@@ -909,7 +913,7 @@ impl Sender {
                             .set(msg.slot() as f64)
                     }
                     if msg.status() == SlotStatus::SlotProcessed {
-                        let processed_slots_len = self.processed.shared.slots_lock().len();
+                        let processed_slots_len = self.processed.shared.slots_lock().heads.len();
                         debug!(
                             "new processed {slot} / {} messages / {} slots / {} bytes",
                             self.processed
@@ -1023,6 +1027,7 @@ impl Sender {
                 .processed
                 .shared
                 .slots_lock()
+                .heads
                 .keys()
                 .next()
                 .copied()
@@ -1056,7 +1061,7 @@ impl Sender {
             gauge!(metrics::CHANNEL_STORAGE_SLOTS_TOTAL).set(replay_lock.len() as f64);
             update_storage_slot_metrics(&replay_lock);
         }
-        update_memory_slot_metrics(&self.processed.shared.slots_lock());
+        update_memory_slot_metrics(&self.processed.shared.slots_lock().heads);
 
         let wakers = self
             .processed
@@ -1101,7 +1106,7 @@ impl SenderShared {
     fn push(&mut self, slot: Slot, message: ParsedMessage, replay_index: Option<u64>) {
         let mut removed_max_slot = None;
 
-        let mut slots_lock = self.shared.slots_lock();
+        let mut slots = self.shared.slots_lock();
 
         // bump current tail
         self.tail = self.tail.wrapping_add(1);
@@ -1140,22 +1145,26 @@ impl SenderShared {
         // store new position for receivers
         self.shared.tail.store(self.tail, Ordering::Relaxed);
 
-        // update slot head info
-        slots_lock.entry(slot).or_insert_with(|| SlotHead {
-            head: self.tail,
-            complete: !self.incomplete_slots.contains(&slot),
-        });
+        // A late notification remains live, but cannot recreate a lost prefix.
+        // Check the fence only when opening a new slot in this commitment.
+        let slots = &mut *slots;
+        if let BTreeMapEntry::Vacant(entry) = slots.heads.entry(slot)
+            && slots.evicted_through.is_none_or(|last| slot > last)
+        {
+            entry.insert(SlotHead {
+                head: self.tail,
+                complete: !self.incomplete_slots.contains(&slot),
+            });
+        }
 
-        // remove not-complete slots
+        // A later eviction may be for an older slot. Advance only when
+        // actually removing an indexed head, including byte-limit evictions.
         if let Some(remove_upto) = removed_max_slot {
-            loop {
-                match slots_lock.first_key_value() {
-                    Some((slot, _)) if *slot <= remove_upto => {
-                        let slot = *slot;
-                        slots_lock.remove(&slot);
-                    }
-                    _ => break,
-                }
+            while let Some((&slot, _)) = slots.heads.first_key_value()
+                && slot <= remove_upto
+            {
+                slots.evicted_through = slots.evicted_through.max(Some(slot));
+                slots.heads.pop_first();
             }
         }
     }
@@ -1298,7 +1307,7 @@ pub struct SharedChannel {
     tail: AtomicU64,
     mask: u64,
     buffer: Box<[Mutex<Item>]>,
-    slots: Mutex<BTreeMap<Slot, SlotHead>>,
+    slots: Mutex<MemorySlots>,
     wakers: Option<Mutex<SmallVec<[Waker; 16]>>>,
 }
 
@@ -1330,51 +1339,43 @@ impl SharedChannel {
     }
 
     pub fn get_head_by_replay_index(&self, replay_index: u64) -> Option<u64> {
-        // trying to find head
-        let tail = self.tail.load(Ordering::Relaxed);
-        let mut head = tail - self.mask;
-        let mut size = tail - head + 1;
-        while size > 1 {
-            let half = size / 2;
-            let mid = head + half;
-
-            let idx = self.get_idx(mid);
-            let item = self.buffer_idx(idx);
-            if item.pos != mid || item.replay_index == u64::MAX {
-                head = mid;
-            }
-
-            size -= half;
-        }
-
-        // verify head
-        let idx = self.get_idx(head);
-        let item = self.buffer_idx(idx);
-        if item.pos != head || item.replay_index == u64::MAX {
+        if replay_index == u64::MAX {
             return None;
         }
-        drop(item);
-
-        // trying to find position for replay_index
-        let mut size = tail - head + 1;
-        while size > 1 {
-            let half = size / 2;
-            let mid = head + half;
-
-            let idx = self.get_idx(mid);
-            let item = self.buffer_idx(idx);
-            head = match item.replay_index.cmp(&replay_index) {
-                std::cmp::Ordering::Equal => return Some(item.pos),
-                std::cmp::Ordering::Less => mid,
-                std::cmp::Ordering::Greater => head,
-            };
-
-            size -= half;
+        let base = self.tail.load(Ordering::Relaxed).wrapping_sub(self.mask);
+        let mut start = 0;
+        let mut end = self.mask + 1;
+        'search: while start < end {
+            let mid = start + (end - start) / 2;
+            // Unwritten or evicted positions form a prefix. In contrast,
+            // memory-only messages (e.g. assembled blocks) can occur anywhere.
+            // Probe past them before deciding which half to discard.
+            for offset in mid..end {
+                let pos = base.wrapping_add(offset);
+                let item = self.buffer_idx(self.get_idx(pos));
+                if item.pos != pos || item.data.is_none() || item.replay_index < replay_index {
+                    start = offset + 1;
+                    continue 'search;
+                }
+                if item.replay_index == replay_index {
+                    return Some(pos);
+                }
+                if item.replay_index != u64::MAX {
+                    break;
+                }
+            }
+            end = mid;
         }
+        None
+    }
 
-        let idx = self.get_idx(head);
-        let item = self.buffer_idx(idx);
-        (item.replay_index == replay_index).then_some(item.pos)
+    pub(crate) fn replay_handoff(&self, next: u64) -> Option<u64> {
+        // Preserve memory-only items immediately after the last disk record.
+        // If it has rotated out, require the exact next record instead.
+        next.checked_sub(1)
+            .and_then(|previous| self.get_head_by_replay_index(previous))
+            .map(|pos| pos.wrapping_add(1))
+            .or_else(|| self.get_head_by_replay_index(next))
     }
 
     #[inline]
@@ -1388,7 +1389,7 @@ impl SharedChannel {
     }
 
     #[inline]
-    fn slots_lock(&self) -> MutexGuard<'_, BTreeMap<Slot, SlotHead>> {
+    fn slots_lock(&self) -> MutexGuard<'_, MemorySlots> {
         mutex_lock(&self.slots)
     }
 
@@ -1440,6 +1441,27 @@ struct Item {
 struct SlotHead {
     head: u64,
     complete: bool,
+}
+
+#[derive(Debug, Default)]
+struct MemorySlots {
+    heads: BTreeMap<Slot, SlotHead>,
+    evicted_through: Option<Slot>,
+}
+
+impl MemorySlots {
+    fn complete_head(&self, slot: Slot) -> Option<u64> {
+        self.heads
+            .get(&slot)
+            .filter(|info| info.complete)
+            .map(|info| info.head)
+    }
+
+    fn first_available(&self) -> Option<Slot> {
+        self.heads
+            .iter()
+            .find_map(|(&slot, info)| info.complete.then_some(slot))
+    }
 }
 
 #[derive(Debug)]
@@ -1817,6 +1839,9 @@ mod bank_tests;
 
 #[cfg(test)]
 mod storage_tests;
+
+#[cfg(test)]
+mod replay_cursor_tests;
 
 #[cfg(test)]
 mod performance_tests;

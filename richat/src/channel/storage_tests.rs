@@ -170,12 +170,19 @@ impl DurableFixture {
     }
 
     fn recover(&mut self) -> anyhow::Result<(Option<Slot>, u64)> {
+        self.recover_with_max_messages(128)
+    }
+
+    fn recover_with_max_messages(
+        &mut self,
+        max_messages: usize,
+    ) -> anyhow::Result<(Option<Slot>, u64)> {
         self.close()?;
         self.shutdown = CancellationToken::new();
         let (messages, threads) = Messages::new(
             MessageParserEncoding::Prost,
             ConfigChannelInner {
-                max_messages: 128,
+                max_messages,
                 max_bytes: 1_048_576,
                 storage: Some(self.config.clone()),
             },
@@ -384,6 +391,200 @@ fn status(slot: Slot, bank_id: Option<u64>, status: SlotStatus) -> Message {
 }
 
 #[test]
+fn replay_eviction_requires_a_committed_and_retained_disk_head() -> anyhow::Result<()> {
+    for flush in [true, false] {
+        let mut fixture = DurableFixture::new()?;
+        if !flush {
+            fixture.config.chunk_target_size = 1_048_576;
+        }
+        fixture.config.max_slots = 3;
+        fixture.recover_with_max_messages(4)?;
+        let sender = fixture.sender.as_mut().unwrap();
+        let messages = fixture.messages.as_ref().unwrap();
+        let storage = messages.storage.as_ref().unwrap();
+        let replay =
+            || messages.get_current_tail_with_replay(CommitmentLevel::Processed, Some(100));
+        let mode = DedupMode::SingleSource;
+        for slot in [100, 99, 101, 102, 103] {
+            sender.push(mode, "one", status(slot, None, SlotStatus::SlotCreatedBank))?;
+        }
+        sender.push(mode, "one", status(100, None, SlotStatus::SlotConfirmed))?;
+        if flush {
+            let deadline = TestInstant::now() + Duration::from_secs(5);
+            while !storage.read_slots().contains_key(&103) {
+                anyhow::ensure!(TestInstant::now() < deadline, "journal did not commit");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(storage.read_slots()[&100].head, 0);
+            assert!(matches!(replay(), Ok(IndexLocation::Storage(0))));
+            assert_eq!(messages.get_first_available_slot(), Some(99));
+        } else {
+            assert!(storage.read_slots().is_empty());
+            assert!(replay().is_err());
+            assert_eq!(messages.get_first_available_slot(), Some(101));
+        }
+        assert!(matches!(
+            messages.subscribe(Some(100), None),
+            Err(SubscribeError::SlotNotAvailable {
+                first_available: 101
+            })
+        ));
+
+        if flush {
+            // Finalizing 99 trims 99 and 100. A new status can reinsert 100 in
+            // sender bookkeeping, but the original journal head is no longer retained.
+            sender.push(mode, "one", status(99, None, SlotStatus::SlotFinalized))?;
+            sender.push(mode, "one", status(100, None, SlotStatus::SlotProcessed))?;
+            assert!(replay().is_err());
+            assert_eq!(messages.get_first_available_slot(), Some(101));
+        }
+        fixture.finish()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_catalog_ranges_skip_stale_heads_without_filling_gaps() -> anyhow::Result<()> {
+    let mut fixture = DurableFixture::new()?;
+    fixture.persist(None)?;
+    fixture.recover()?;
+    let messages = fixture.messages.as_ref().unwrap();
+    let storage = messages.storage.as_ref().unwrap();
+    assert_eq!(storage.first_slot_head(..), Some((99, 0)));
+    assert_eq!(storage.first_slot_head(98..=98), None);
+    assert_eq!(storage.first_slot_head(100..=100), Some((100, 1)));
+    assert_eq!(storage.first_slot_head(101..), None);
+
+    // The sender's retention decision can precede the writer's trim commit.
+    let replay = messages.replay_info.as_deref().unwrap();
+    mutex_lock(replay).get_mut(&99).unwrap().head = 3;
+    assert_eq!(messages.get_first_available_slot(), Some(100));
+    assert!(
+        messages
+            .get_current_tail_with_replay(CommitmentLevel::Processed, Some(99))
+            .is_err()
+    );
+    mutex_lock(replay).remove(&99);
+    assert_eq!(messages.get_first_available_slot(), Some(100));
+    mutex_lock(replay).clear();
+    assert_eq!(messages.get_first_available_slot(), None);
+    fixture.finish()
+}
+
+#[test]
+fn recovered_out_of_order_prefix_cannot_be_replayed_from_a_late_status() -> anyhow::Result<()> {
+    let mut fixture = DurableFixture::new()?;
+    fixture.recover()?;
+    let mode = DedupMode::SingleSource;
+    let sender = fixture.sender.as_mut().unwrap();
+    sender.push(mode, "one", status(99, None, SlotStatus::SlotFinalized))?;
+    // Slot 101 already has a durable prefix before the checkpoint's first record.
+    for slot in [101, 100] {
+        sender.push(mode, "one", status(slot, None, SlotStatus::SlotCreatedBank))?;
+    }
+    assert_eq!(fixture.recover()?, (Some(100), 3));
+    let messages = fixture.messages.as_ref().unwrap();
+    let sender = fixture.sender.as_mut().unwrap();
+    sender.push(mode, "one", status(101, None, SlotStatus::SlotConfirmed))?;
+    let location = messages.get_current_tail_with_replay(CommitmentLevel::Processed, Some(101));
+    assert!(
+        matches!(location, Ok(IndexLocation::Storage(1))),
+        "{location:?}"
+    );
+    assert!(messages.subscribe(Some(101), None).is_err());
+    assert_eq!(messages.get_first_available_slot(), Some(99));
+    fixture.finish()
+}
+
+#[test]
+fn recovered_slot_trimmed_before_its_first_update_cannot_reopen_on_disk() -> anyhow::Result<()> {
+    let mut fixture = DurableFixture::new()?;
+    fixture.recover()?;
+    let mode = DedupMode::SingleSource;
+    let sender = fixture.sender.as_mut().unwrap();
+    sender.push(mode, "one", status(99, None, SlotStatus::SlotFinalized))?;
+    for slot in [100, 101, 102] {
+        sender.push(mode, "one", status(slot, None, SlotStatus::SlotCreatedBank))?;
+    }
+    fixture.config.max_slots = 1;
+    assert_eq!(fixture.recover()?, (Some(100), 4));
+    let messages = fixture.messages.as_ref().unwrap();
+    let storage = messages.storage.as_ref().unwrap();
+    let sender = fixture.sender.as_mut().unwrap();
+    sender.push(mode, "one", status(100, None, SlotStatus::SlotFinalized))?;
+    sender.push(mode, "one", status(101, None, SlotStatus::SlotConfirmed))?;
+    sender.push(mode, "one", status(103, None, SlotStatus::SlotCreatedBank))?;
+    let deadline = TestInstant::now() + Duration::from_secs(5);
+    while storage.first_slot_head(103..=103).is_none() {
+        anyhow::ensure!(TestInstant::now() < deadline, "journal did not commit");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let result = messages.get_current_tail_with_replay(CommitmentLevel::Processed, Some(101));
+    assert!(result.is_err(), "trimmed prefix reopened at {result:?}");
+    assert_eq!(messages.get_first_available_slot(), Some(102));
+    assert!(messages.subscribe(Some(101), None).is_err());
+    fixture.finish()
+}
+
+#[test]
+fn recovered_disk_head_takes_priority_over_conflicting_memory() -> anyhow::Result<()> {
+    let mut fixture = DurableFixture::new()?;
+    fixture.persist(None)?;
+    fixture.recover()?;
+    let messages = fixture.messages.as_ref().unwrap();
+    let sender = fixture.sender.as_mut().unwrap();
+    // Simulate a stale complete flag without losing the recovered replay identity.
+    sender.processed.incomplete_slots.remove(&100);
+    sender.push(
+        DedupMode::SingleSource,
+        "one",
+        status(100, None, SlotStatus::SlotConfirmed),
+    )?;
+    let replay = || messages.get_current_tail_with_replay(CommitmentLevel::Processed, Some(100));
+    assert!(matches!(replay(), Ok(IndexLocation::Storage(1))));
+    fixture.finish()
+}
+
+#[test]
+fn recovered_partial_slot_replay_starts_from_disk_not_only_its_new_tail() -> anyhow::Result<()> {
+    let mut fixture = DurableFixture::new()?;
+    fixture.persist(None)?;
+    fixture.config.max_slots = 1;
+    assert_eq!(fixture.recover()?, (Some(100), 3));
+    let sender = fixture.sender.as_mut().unwrap();
+    let messages = fixture.messages.as_ref().unwrap();
+    let mode = DedupMode::SingleSource;
+    sender.push(mode, "one", status(100, None, SlotStatus::SlotCreatedBank))?;
+    assert!(matches!(
+        messages.get_current_tail_with_replay(CommitmentLevel::Processed, Some(100)),
+        Ok(IndexLocation::Storage(1))
+    ));
+    assert!(matches!(
+        messages.subscribe(Some(100), None),
+        Err(SubscribeError::SlotEvicted { slot: 100 })
+    ));
+    sender.push(mode, "one", status(100, None, SlotStatus::SlotFinalized))?;
+    sender.push(mode, "one", status(101, None, SlotStatus::SlotCreatedBank))?;
+    sender.push(mode, "one", status(101, None, SlotStatus::SlotFinalized))?;
+    assert!(!mutex_lock(&sender.replay).contains_key(&100));
+    assert!(
+        messages
+            .shared_processed
+            .slots_lock()
+            .heads
+            .contains_key(&100)
+    );
+    assert!(
+        messages
+            .get_current_tail_with_replay(CommitmentLevel::Processed, Some(100))
+            .is_err()
+    );
+    assert!(messages.subscribe(Some(100), None).is_err());
+    assert_eq!(messages.get_first_available_slot(), Some(101));
+    fixture.finish()
+}
+
+#[test]
 fn ambiguous_finalization_cannot_skip_unresolved_banks_after_restart() -> anyhow::Result<()> {
     let mut fixture = DurableFixture::new()?;
     assert_eq!(fixture.recover()?, (None, 0));
@@ -462,3 +663,5 @@ fn ambiguous_finalization_cannot_skip_unresolved_banks_after_restart() -> anyhow
     fixture.finish()?;
     Ok(())
 }
+
+mod replay_delivery;

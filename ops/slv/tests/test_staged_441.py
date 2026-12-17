@@ -38,12 +38,33 @@ def assertions_pass(task, **variables):
 
 
 class PairingTests(unittest.TestCase):
+    def test_450_reviewed_version_label_and_standalone_guards(self):
+        label = "richat-v11.0.0-agave4.5.0-clean-aaaaaaaaaaaa"
+        for name in ("switch_agave_staged.yml", "build_agave_staged.yml"):
+            gate = task_named(name, "Ensure agave version is resolved")
+            for tag, ok in (("v4.5.0", True), ("v4.5.0-rc.1", False), ("v4.5.1", False)):
+                self.assertEqual(assertions_pass(gate, agave_version_resolved=tag),ok)
+        for name in ("switch_agave_staged.yml", "switch_richat_staged.yml"):
+            gate = task_named(name, "Deny standalone 4.5")
+            values = dict(agave_version_resolved="v4.5.0",richat_version_resolved=label)
+            self.assertTrue(assertions_pass(gate,confirm="no",**values))
+            self.assertFalse(assertions_pass(gate,confirm="yes",**values))
+        build = task_named("build_richat_staged.yml", "Validate source toolchain")
+        for tag, source, rust, ok in [(label,"6.0.0","1.99.1",True),
+                                      (label,"5.0.0","1.98.1",False),
+                                      (label,"6.0.0","1.98.1",False),
+                                      (label.replace("4.5.0","4.5.1"),"6.0.0","1.99.1",False),
+                                      ("generic","6.0.0","1.99.1",False)]:
+            self.assertEqual(assertions_pass(build, richat_version_resolved=tag,
+                src_facts=dict(toolchain=rust,geyser_interface=source)),ok)
+
     def test_agave_rejects_unreviewed_44_patch(self):
         for filename in ('build_agave_staged.yml', 'switch_agave_staged.yml'):
             guard = task_named(filename, 'Ensure agave version is resolved')
             with self.subTest(filename=filename):
                 self.assertTrue(assertions_pass(guard, agave_version_resolved='v4.4.1'))
-                self.assertFalse(assertions_pass(guard, agave_version_resolved='v4.4.2'))
+                self.assertTrue(assertions_pass(guard, agave_version_resolved='v4.4.2'))
+                self.assertFalse(assertions_pass(guard, agave_version_resolved='v4.4.3'))
 
     def test_agave_checkout_requires_441_toolchain_and_commit(self):
         task = task_named('build_agave_staged.yml', 'Validate staged Agave toolchain')
@@ -82,6 +103,7 @@ class PairingTests(unittest.TestCase):
             ('richat-v11-agave4.4.1', '5.0.0', '1.98.1', True),
             ('richat-v11-agave4.4.1', '5.0.0', '1.97.1', False),
             ('richat-v11-agave4.4.1', '4.4.1', '1.98.1', False),
+            ('richat-v11-agave4.4.2', '5.0.0', '1.98.1', False),
             ('richat-v11-agave4.4.0', '4.4.0', '1.98.1', False),
             ('richat-v11-agave4.4.2', '5.0.0', '1.98.1', False),
             ('richat-v11-agave4.3.2', '5.0.0', '1.98.1', False),
@@ -139,6 +161,9 @@ class SwitchPreflightTests(unittest.TestCase):
         (self.release / 'SHA256SUMS').write_text(''.join(
             hashlib.sha256((self.release / artifact).read_bytes()).hexdigest() + '  ' + artifact + '\n'
             for artifact in artifacts))
+        # This shell-only fixture models the build-time receipt. test_staged_450
+        # exercises the separate controller file and complete preview ordering.
+        self.receipt = {'stdout': hashlib.sha256((self.release / 'SHA256SUMS').read_bytes()).hexdigest()}
 
     def richat_fixture(self, label='richat-v11-agave4.4.1', interface='5.0.0', rust='1.98.1', extra=None):
         (self.release / 'librichat_plugin_agave.so').write_bytes(b'offline plugin fixture; never loaded')
@@ -156,13 +181,41 @@ class SwitchPreflightTests(unittest.TestCase):
     def richat_preflight(self, label='richat-v11-agave4.4.1'):
         task = task_named('switch_richat_staged.yml', 'Verify staged Richat build completion')
         script = template(task['shell'], richat_release_dir=str(self.release),
+            paired_preview_receipt=self.receipt,
             richat_version_resolved=label, richat_lib_name='librichat_plugin_agave.so', richat_daemon_name='richat')
         return subprocess.run(['/bin/bash', '-c', script], env=self.environment, text=True, capture_output=True)
+
+    def test_450_pair_preflight_with_corrupt_metadata(self):
+        label = 'richat-v11.0.0-agave4.5.0-clean-aaaaaaaaaaaa'
+        extra = {'git_commit':'a'*40,'agave_version':'v4.5.0','diagnostics':'removed',
+                 'quinn-proto':'0.11.19', 'quinn-udp':'0.5.16','solana-transaction':'6.0.0',
+                 'solana-message':'6.0.0','yellowstone-grpc-proto':'14.0.1',
+                 'lock_sha256':POLICY["staged_450_richat_lock"],'fuzz_lock_sha256':POLICY["staged_450_fuzz_lock"]}
+        for key in [None,*extra]:
+            values = extra.copy()
+            if key: values[key]='mismatch'
+            self.richat_fixture(label,'6.0.0','1.99.1',values)
+            r=self.richat_preflight(label)
+            self.assertEqual(r.returncode==0,key is None,(key,r.stderr))
+        good = {'rustc':'rustc 1.99.1', 'geyser_interface':'6.0.0',
+                'git_commit':POLICY['staged_agave_commits']['4.5.0'],
+                'lock_sha256':POLICY['staged_agave_lock_checksums']['4.5.0']}
+        for key in [None,*good]:
+            values = good.copy()
+            if key: values[key]='mismatch'
+            self.agave_fixture('4.5.0',values)
+            r=self.agave_preflight('4.5.0')
+            self.assertEqual(r.returncode==0,key is None,(key,r.stderr))
 
     def test_richat_441_switch_accepts_explicit_pair(self):
         self.richat_fixture()
         result = self.richat_preflight()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_agave_only_review_does_not_authorize_relabelled_richat(self):
+        label = 'richat-v11-agave4.4.2'
+        self.richat_fixture(label=label, extra={'agave_version': 'v4.4.2'})
+        self.assertNotEqual(self.richat_preflight(label).returncode, 0)
 
     def test_richat_generic_interface5_cannot_bypass_review(self):
         self.richat_fixture(label='candidate')
@@ -233,6 +286,7 @@ class SwitchPreflightTests(unittest.TestCase):
             target.symlink_to(self.release, target_is_directory=True)
         task = task_named('switch_agave_staged.yml', 'Verify staged Agave build completion')
         script = template(task['shell'], staging_root=str(staging), agave_version_resolved='v' + version,
+            paired_preview_receipt=self.receipt,
             bin_src=str(target / 'src/bin'), do_link_libs=False)
         return subprocess.run(['/bin/bash', '-c', script], env=self.environment, text=True, capture_output=True)
 
@@ -246,6 +300,49 @@ class SwitchPreflightTests(unittest.TestCase):
             with self.subTest(extra=extra):
                 self.agave_fixture(extra=extra)
                 self.assertNotEqual(self.agave_preflight().returncode, 0)
+
+    def test_agave_442_switch_checks_upstream_commit_compiler_interface_and_lock(self):
+        good = {'git_commit': '1def29ed73e3b6ab84dae0a0df02658b412ae67a',
+                'lock_sha256': 'b1a9d09e8c34be62f0ed88b6b54872138bdcbb2b3820d5100198caf0f0822951'}
+        self.agave_fixture('4.4.2', good)
+        result = self.agave_preflight('4.4.2')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for change in ({'git_commit': '5bb304027fe1a166b02cb26dc8c161593f416fca'},
+                       {'lock_sha256': None}, {'lock_sha256': '0' * 64},
+                       {'geyser_interface': '4.4.2'}, {'rustc': 'rustc 1.97.1'},
+                       {'agave_version': 'v4.4.1'}):
+            with self.subTest(change=change):
+                self.agave_fixture('4.4.2', {**good, **change})
+                self.assertNotEqual(self.agave_preflight('4.4.2').returncode, 0)
+
+    def test_agave_only_switch_backup_restores_the_441_bin_directory(self):
+        active = self.root / 'active' / 'bin'
+        old = self.root / 'v4.4.1' / 'bin'
+        candidate = self.root / 'v4.4.2' / 'bin'
+        backup = self.root / 'backup'
+        for directory in (active, old, candidate, backup):
+            directory.mkdir(parents=True)
+        for name in ('agave-validator', 'solana'):
+            (old / name).touch()
+            (candidate / name).touch()
+            (active / name).symlink_to(old / name)
+        (active / 'previous-only').write_text('preserve')
+        (candidate / 'solana-new-cli').touch()
+        for prefix in ('Backup current active_release/bin', 'Symlink staged binaries into active_release/bin'):
+            task = task_named('switch_agave_staged.yml', prefix)
+            script = template(task['shell'], active_bin=str(active), bin_src=str(candidate), backup_dir=str(backup))
+            subprocess.run(['/bin/bash', '-ec', script], check=True, capture_output=True)
+        self.assertEqual((active / 'agave-validator').resolve(), candidate / 'agave-validator')
+        self.assertTrue((active / 'solana-new-cli').exists())
+        restore = active.with_name('bin.restore')
+        subprocess.run(['cp', '-a', str(backup / 'bin'), str(restore)], check=True)
+        self.assertEqual((restore / 'agave-validator').resolve(), old / 'agave-validator')
+        active.rename(active.with_name('bin.candidate'))
+        restore.rename(active)
+        for name in ('agave-validator', 'solana'):
+            self.assertEqual((active / name).resolve(), old / name)
+        self.assertEqual((active / 'previous-only').read_text(), 'preserve')
+        self.assertFalse((active / 'solana-new-cli').exists())
 
     def test_agave_44_cannot_skip_completion_and_cli_checksum_coverage(self):
         for fault in ('incomplete', 'missing-manifest', 'missing-info', 'corrupt', 'extra-cli', 'symlink-cli'):
@@ -299,7 +396,7 @@ class RichatRollbackTests(unittest.TestCase):
             ANSIBLE_CONFIG=str(self.root / 'ansible.cfg'), ANSIBLE_NOCOWS='1')
         (self.root / 'ansible.cfg').write_text('[defaults]\nretry_files_enabled = False\n')
 
-    def run_switch(self, fault=None, original='links', do_daemon=True):
+    def run_switch(self, fault=None, original='links', do_daemon=True, pair_hook=False):
         install_root = self.root / 'installation'
         live = self.root / 'live'
         release = self.root / 'release'
@@ -318,6 +415,18 @@ class RichatRollbackTests(unittest.TestCase):
         staged_plugin.write_bytes(b'new plugin')
         (release / 'richat').write_bytes(b'new daemon')
         transaction = copy.deepcopy(task_named('switch_richat_staged.yml', 'Apply Richat switch'))
+        guard_tasks = []
+        if pair_hook:
+            hook = self.root / '42-slv-richat-pair.conf'
+            hook.symlink_to(self.root / 'unavailable-pinned-hook.conf')
+            guard_tasks = [copy.deepcopy(task_named('switch_richat_staged.yml', name)) for name in (
+                'Inspect Richat pair startup hook', 'Reject standalone daemon replacement',
+            )]
+            guard_tasks[0]['stat']['path'] = str(hook)
+            play_tasks = tasks('switch_richat_staged.yml')
+            names = [task.get('name', '') for task in play_tasks]
+            self.assertLess(names.index(guard_tasks[0]['name']), names.index(guard_tasks[1]['name']))
+            self.assertLess(names.index(guard_tasks[1]['name']), names.index(transaction['name']))
         if fault:
             position = next(index for index, task in enumerate(transaction['block'])
                             if task['name'].startswith(fault))
@@ -341,12 +450,15 @@ class RichatRollbackTests(unittest.TestCase):
         playbook.write_text(yaml.safe_dump([{
             'name': 'Offline Richat transaction fixture', 'hosts': 'localhost', 'connection': 'local',
             'gather_facts': False, 'become': False, 'vars': variables,
-            'environment': {'PATH': self.environment['PATH']}, 'tasks': [transaction],
+            'environment': {'PATH': self.environment['PATH']}, 'tasks': [*guard_tasks, transaction],
         }], sort_keys=False))
         result = subprocess.run([shutil.which('ansible-playbook'), '-i', 'localhost,', '-c', 'local', str(playbook)],
             env=self.environment, text=True, capture_output=True, timeout=60)
         self.assertFalse(self.forbidden.exists(), result.stdout + result.stderr)
         backups = list(install_root.glob('switch-backup-*'))
+        if pair_hook and do_daemon:
+            self.assertEqual(backups, [], result.stdout + result.stderr)
+            return result, plugin, current, daemon, None
         self.assertEqual(len(backups), 1, result.stdout + result.stderr)
         return result, plugin, current, daemon, backups[0]
 
@@ -368,6 +480,19 @@ class RichatRollbackTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_restored(plugin, current, daemon)
         self.assertTrue((backup / 'ROLLBACK_COMPLETE').exists())
+
+    def test_pair_startup_hook_blocks_generic_switch_before_any_mutation(self):
+        result, plugin, current, daemon, _ = self.run_switch(pair_hook=True)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('cutover-richat-pair.py', result.stdout)
+        self.assert_restored(plugin, current, daemon)
+
+    def test_pair_startup_hook_allows_plugin_only_switch(self):
+        result, plugin, current, daemon, _ = self.run_switch(do_daemon=False, pair_hook=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(plugin.resolve(), self.root / 'release/librichat_plugin_agave.so')
+        self.assertEqual(current.resolve(), self.root / 'release')
+        self.assertEqual(daemon.read_bytes(), b'old daemon')
 
     def test_partial_link_switch_restores_original_files(self):
         result, plugin, current, daemon, backup = self.run_switch(fault="Repoint 'current'", original='file')

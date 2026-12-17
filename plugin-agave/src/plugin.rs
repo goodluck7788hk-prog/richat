@@ -7,10 +7,10 @@ use {
         version::VERSION,
     },
     agave_geyser_plugin_interface::geyser_plugin_interface::{
-        GeyserPlugin, GeyserPluginError, ReplicaAccountInfoVersions,
-        ReplicaBlockFooterInfoVersions, ReplicaBlockInfoVersions, ReplicaEntryInfoVersions,
-        ReplicaEntryUpdateParentInfoVersions, ReplicaTransactionInfoVersions,
-        Result as PluginResult, SlotStatus,
+        GeyserPlugin, GeyserPluginError, ReplicaAccountInfoV3, ReplicaAccountInfoV4,
+        ReplicaAccountInfoVersions, ReplicaBlockFooterInfoVersions, ReplicaBlockInfoVersions,
+        ReplicaEntryInfoVersions, ReplicaEntryUpdateParentInfoVersions,
+        ReplicaTransactionInfoVersions, Result as PluginResult, SlotStatus,
     },
     futures::future::BoxFuture,
     log::error,
@@ -232,6 +232,7 @@ impl GeyserPlugin for Plugin {
         slot: Slot,
         bank_id: BankId,
     ) -> PluginResult<()> {
+        let projected;
         let account = match account {
             ReplicaAccountInfoVersions::V0_0_1(_info) => {
                 unreachable!("ReplicaAccountInfoVersions::V0_0_1 is not supported")
@@ -240,6 +241,10 @@ impl GeyserPlugin for Plugin {
                 unreachable!("ReplicaAccountInfoVersions::V0_0_2 is not supported")
             }
             ReplicaAccountInfoVersions::V0_0_3(info) => info,
+            ReplicaAccountInfoVersions::V0_0_4(info) => {
+                projected = account_v3_view(info);
+                &projected
+            }
         };
 
         let inner = self.inner.as_ref().expect("initialized");
@@ -410,3 +415,19 @@ pub unsafe extern "C" fn _create_plugin() -> *mut dyn GeyserPlugin {
 
 #[cfg(test)]
 mod tests;
+
+// Agave 4.5.0 emits V3. Geyser 6 also defines V4, whose optional txn_index
+// has no field in Yellowstone 14. Keep signature, write_version and borrows.
+#[inline]
+fn account_v3_view<'a>(info: &ReplicaAccountInfoV4<'a>) -> ReplicaAccountInfoV3<'a> {
+    ReplicaAccountInfoV3 {
+        pubkey: info.pubkey,
+        lamports: info.lamports,
+        owner: info.owner,
+        executable: info.executable,
+        rent_epoch: info.rent_epoch,
+        data: info.data,
+        write_version: info.write_version,
+        txn: info.txn,
+    }
+}

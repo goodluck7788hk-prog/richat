@@ -2,8 +2,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import shlex
 import subprocess
 import tempfile
+import unittest
 
 import jinja2
 import yaml
@@ -28,7 +30,9 @@ def check(condition, name):
 
 
 def inspect(path, overrides=None):
-    script = jinja2.Environment(undefined=jinja2.StrictUndefined).from_string(task['shell']).render(richat_local_src=str(path))
+    env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+    env.filters['quote'] = shlex.quote
+    script = env.from_string(task['shell']).render(richat_local_src=str(path))
     return subprocess.run(['/bin/bash', '-c', script], env=dict(os.environ, **(overrides or {})), text=True, capture_output=True)
 
 
@@ -43,7 +47,8 @@ with tempfile.TemporaryDirectory(prefix='richat-source-contract-') as temporary:
     fixture = directory / 'fixture'
     subprocess.run(['git', 'clone', '--no-checkout', '--no-hardlinks', str(SOURCE), str(fixture)], check=True, capture_output=True)
     linked = directory / 'linked'
-    subprocess.run(['git', '-C', str(fixture), 'worktree', 'add', '--detach', str(linked), 'HEAD'], check=True, capture_output=True)
+    linked.mkdir()
+    (linked / '.git').write_text('gitdir: ' + str(fixture / '.git/worktrees/example') + '\n')
     check(inspect(linked).returncode != 0, 'linked worktree is rejected before source copy')
     plain = directory / 'not-a-repository'
     plain.mkdir()
@@ -90,6 +95,12 @@ with tempfile.TemporaryDirectory(prefix='richat-source-contract-') as temporary:
         check(extra_vars.get('allow_dirty') == expected_dirty, 'dirty-tree guard preserved ' + expected_dirty)
         if '--src' in extra:
             check(extra_vars.get('richat_local_src') == extra[1], 'explicit source override remains correctly quoted')
+    tag = 'richat-v11.0.0-agave4.5.0-clean-aaaaaaaaaaaa'
+    cmd = ['/bin/bash', str(WRAPPER), 'example-rpc', tag]
+    result = subprocess.run(cmd, env=environment, text=True, capture_output=True)
+    check(result.returncode == 0 and str(home / 'dev/claude-project/richat-agave-4.5.0') in arguments_file.read_text(), '4.5 uses the clean candidate source')
+    result = subprocess.run(cmd+['--allow-dirty'], env=environment, text=True, capture_output=True)
+    check(result.returncode != 0,'4.5 cannot bypass the dirty guard')
     check(not transport_marker.exists(), 'no real or stub SSH transport invoked')
 
 dirty_task = next(item for item in play['tasks'] if item.get('name') == 'Refuse to build an uncommitted tree (reproducibility)')
@@ -105,9 +116,14 @@ for name in ['install_richat.yml', 'geyser_richat_build.yml']:
     clone_position = next(index for index, item in enumerate(legacy['tasks']) if 'git' in item)
     check(position < clone_position, name + ' rejects before repository changes')
     condition = guard['assert']['that'][0]
-    for label, expected in [('richat-v11.0.0-agave4.3', False), ('richat-v11.0.0-agave4.3.0', False), ('richat-v11.0.0-agave4.3.2-candidate', False), ('richat-v11.0.0-agave4.2', True), ('richat-v11.0.0-agave4.30', True)]:
+    for label, expected in [('richat-v11.0.0-agave4.5.0-clean-aaaaaaaaaaaa',False), ('richat-v11.0.0-agave4.3', False), ('richat-v11.0.0-agave4.3.0', False), ('richat-v11.0.0-agave4.3.2-candidate', False), ('richat-v11.0.0-agave4.2', True), ('richat-v11.0.0-agave4.30', True)]:
         actual = Templar(loader=DataLoader(), variables={'richat_version_resolved': label}).template('{{ ' + condition + ' }}')
         check(actual is expected, name + ' guard policy ' + label)
 
 print('Failed checks: ' + str(len(failures)))
-raise SystemExit(1 if failures else 0)
+class SourceContract(unittest.TestCase):
+    def test_controller_contract(self):
+        self.assertEqual(failures, [])
+
+if __name__ == '__main__':
+    unittest.main()

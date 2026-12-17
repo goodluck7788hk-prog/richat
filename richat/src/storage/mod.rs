@@ -25,6 +25,7 @@ use {
     solana_commitment_config::CommitmentLevel,
     std::{
         collections::{BTreeMap, VecDeque},
+        ops::RangeBounds,
         path::PathBuf,
         sync::{Arc, Mutex, atomic::Ordering},
         thread,
@@ -127,6 +128,13 @@ impl Storage {
                 continue;
             }
 
+            let IndexLocation::Storage(head) = locked_state.head else {
+                ReplayQueue::drop_req(&storage.replay_queue);
+                continue;
+            };
+            if req.state.head.is_some_and(|expected| expected != head) {
+                req.state = ReplayState::default();
+            }
             if let Some(error) = req.state.read_error.take() {
                 drop(locked_state);
                 req.client.push_error(error);
@@ -134,18 +142,9 @@ impl Storage {
                 continue;
             }
 
-            let IndexLocation::Storage(head) = locked_state.head else {
-                ReplayQueue::drop_req(&storage.replay_queue);
-                continue;
-            };
-
-            let mut current_head = *req.state.head.get_or_insert(head);
-            if current_head != head {
-                req.state.messages.clear();
-            }
-
             let ts = Instant::now();
             let mut pushed = false;
+            let mut last_consumed = None;
             let mut messages_len = req.client.messages_len.load(Ordering::Relaxed);
             while messages_len <= req.client.messages_replay_len_max {
                 let Some((index, message)) = req.state.messages.pop_front() else {
@@ -166,28 +165,32 @@ impl Storage {
                     pushed = true;
                 }
 
-                current_head = index;
+                last_consumed = Some(index);
             }
 
-            locked_state.head = IndexLocation::Storage(current_head);
-            req.state.head = Some(current_head);
+            // Storage and memory cursors both identify the next record to deliver.
+            // This includes the very first record, even at journal index zero.
+            let next = last_consumed.map_or(head, |index| index + 1);
+            locked_state.head = IndexLocation::Storage(next);
+            req.state.head = Some(next);
             if pushed {
                 locked_state.observe_time_to_first_message();
             }
 
             if req.state.read_finished && req.state.messages.is_empty() {
-                if let Some(head) = req.messages.get_head_by_replay_index(current_head + 1) {
+                let handoff = req.messages.replay_handoff(next);
+                if let Some(head) = handoff {
                     locked_state.head = IndexLocation::Memory(head);
-                } else {
-                    req.state.read_error = Some(Status::internal(
-                        "failed to connect replay index to memory channel",
-                    ));
                 }
 
                 req.metric_cpu_usage
                     .increment(duration_to_seconds(ts.elapsed()));
                 drop(locked_state);
-                if pushed {
+                if handoff.is_none() {
+                    req.client.push_error(Status::data_loss(
+                        "failed to connect replay index to memory channel",
+                    ));
+                } else if pushed {
                     req.client.wake();
                 }
                 ReplayQueue::drop_req(&storage.replay_queue);
@@ -200,18 +203,17 @@ impl Storage {
             }
 
             if !req.state.read_finished && req.state.messages.len() < messages_decode_per_tick {
-                let mut messages_decoded = 0;
-                'outer: for chunk_result in
-                    storage.read_messages_from_index(current_head + 1, parser)
-                {
+                // The reader may be ahead of delivery while a small subscriber
+                // budget leaves part of the previous batch queued.
+                let messages = &mut req.state.messages;
+                let read_from = messages.back().map_or(next, |(index, _)| index + 1);
+                let batch_start = messages.len();
+                'outer: for chunk_result in storage.read_messages_from_index(read_from, parser) {
                     match chunk_result {
                         Ok(mut chunk) => {
                             for result in &mut chunk {
                                 match result {
-                                    Ok(record) => {
-                                        messages_decoded += 1;
-                                        req.state.messages.push_back(record);
-                                    }
+                                    Ok(record) => messages.push_back(record),
                                     Err(error) => {
                                         req.state.read_error =
                                             Some(Status::internal(error.to_string()));
@@ -225,12 +227,24 @@ impl Storage {
                             break;
                         }
                     }
-                    if messages_decoded >= messages_decode_per_tick {
+                    if messages.len() - batch_start >= messages_decode_per_tick {
                         break;
                     }
                 }
 
-                if messages_decoded < messages_decode_per_tick && req.state.read_error.is_none() {
+                // Retention can move the reader to a later chunk after admission.
+                // Indices increase within and across chunks, so check both ends
+                // against the batch length before any of these records can drain.
+                let decoded = messages.len() - batch_start;
+                if decoded > 0
+                    && (messages[batch_start].0 != read_from
+                        || messages[messages.len() - 1].0.checked_sub(read_from)
+                            != Some((decoded - 1) as u64))
+                {
+                    req.state.read_error = Some(Status::data_loss(format!(
+                        "non-contiguous disk replay starting at index {read_from}"
+                    )));
+                } else if decoded < messages_decode_per_tick && req.state.read_error.is_none() {
                     req.state.read_finished = true;
                 }
             }
@@ -279,6 +293,17 @@ impl Storage {
                 source,
             })
             .context("failed to enqueue storage message")
+    }
+
+    /// Copy one committed cursor, releasing the catalog before the caller
+    /// consults the sender's retention state.
+    pub(crate) fn first_slot_head(&self, range: impl RangeBounds<Slot>) -> Option<(Slot, u64)> {
+        self.metadata
+            .catalog()
+            .slots
+            .range(range)
+            .next()
+            .map(|(&slot, meta)| (slot, meta.first_index))
     }
 
     pub fn read_slots(&self) -> BTreeMap<Slot, SlotIndexValue> {

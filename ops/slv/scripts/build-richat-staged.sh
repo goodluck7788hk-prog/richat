@@ -41,15 +41,18 @@ Refuses to build when:
   - Git metadata depends on a linked worktree, symlink or external object store
   - <label> is the release that is live right now (pick a new label)
 
+Agave 4.5.0 selects ~/dev/claude-project/richat-agave-4.5.0, clean pair only.
 Agave 4.4.1 requires interface 5.0.0 / Rust 1.98.1. Select its reviewed source
 with --src and an explicit unused agave4.4.1 release label;
 the default production version pins are intentionally not updated automatically.
 
-Activate with (dry-run first):
+Activate with (dry-run first, for hosts without a pair startup hook):
   ~/.slv/scripts/switch-richat.sh <host> <label>
   ~/.slv/scripts/switch-richat.sh <host> <label> --apply
   ssh <host> 'sudo systemctl restart richat.service'   # daemon FIRST
   ssh <host> 'sudo systemctl restart solv.service'     # then plugin
+For example-rpc with a pair startup hook, see the cutover-richat-pair.py
+workflow in ~/.slv/UPGRADE.md.
 
 Arguments:
   <host>          Inventory hostname (e.g. example-rpc)
@@ -60,12 +63,12 @@ Arguments:
 USAGE
 }
 
-HOST=""; VERSION_ARG=""; EXTRA_ARGS=(-e '{"allow_dirty":"no"}')
+HOST=""; VERSION_ARG=""; SRC_GIVEN=no; DIRTY=no; EXTRA_ARGS=(-e '{"allow_dirty":"no"}')
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help)     usage; exit 0 ;;
-    --allow-dirty) EXTRA_ARGS+=(-e '{"allow_dirty":"yes"}'); shift ;;
-    --src)         EXTRA_ARGS+=(-e "$(python3 -c 'import json,os,sys; print(json.dumps({"richat_local_src": os.path.abspath(os.path.expanduser(sys.argv[1]))}))' "${2:?--src needs a path}")"); shift 2 ;;
+    --allow-dirty) DIRTY=yes; EXTRA_ARGS+=(-e '{"allow_dirty":"yes"}'); shift ;;
+    --src)         SRC_GIVEN=yes; EXTRA_ARGS+=(-e "$(python3 -c 'import json,os,sys; print(json.dumps({"richat_local_src": os.path.abspath(os.path.expanduser(sys.argv[1]))}))' "${2:?--src needs a path}")"); shift 2 ;;
     -*)            echo "unknown option: $1" >&2; usage; exit 1 ;;
     *)             if [[ -z "$HOST" ]]; then HOST="$1"; elif [[ -z "$VERSION_ARG" ]]; then VERSION_ARG="$1"; else echo "unexpected arg: $1" >&2; exit 1; fi; shift ;;
   esac
@@ -83,6 +86,16 @@ fi
 if [[ -n "$VERSION_ARG" && ! "$VERSION_ARG" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
   echo "ERROR: invalid Richat release label: $VERSION_ARG" >&2
   exit 1
+fi
+
+if [[ "$VERSION_ARG" == *agave4.5* ]]; then
+  [[ "$DIRTY" == no && "$VERSION_ARG" =~ ^richat-v11\.0\.0-agave4\.5\.0-clean-[0-9a-f]{12}$ ]] || {
+    echo "4.5 requires clean committed source and a unique paired label ending in 12 hex digits" >&2
+    exit 1
+  }
+  if [[ "$SRC_GIVEN" == no ]]; then
+    EXTRA_ARGS+=(-e "$(python3 -c 'import json,os; print(json.dumps({"richat_local_src": os.path.expanduser("~/dev/claude-project/richat-agave-4.5.0")}))')")
+  fi
 fi
 
 INV=~/.slv/inventory.mainnet.rpcs.yml
@@ -118,6 +131,4 @@ echo
 
 ansible-playbook -i "$INV" "$PLAYBOOK" --limit "$HOST" "${EXTRA_ARGS[@]}"
 
-echo
-echo "==> Build done. See the build summary above. $HOST is still running the"
-echo "    OLD plugin + daemon until you run switch-richat.sh and restart."
+echo "==> Staged only. Use the paired controller for 4.5.0. Live services are unchanged."

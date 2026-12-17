@@ -34,6 +34,8 @@ pub enum SubscribeError {
     NotInitialized,
     #[error("slot {slot} is not ready yet; latest observed slot: {last_observed}")]
     SlotNotReady { slot: Slot, last_observed: Slot },
+    #[error("history for slot {slot} has been evicted")]
+    SlotEvicted { slot: Slot },
     #[error("only available from slot {first_available}")]
     SlotNotAvailable { first_available: Slot },
 }

@@ -48,8 +48,32 @@
     - name: Ensure richat_version is provided
       assert:
         that:
-          - richat_version_resolved is match('^[A-Za-z0-9][A-Za-z0-9._+-]*$')
+          - richat_version_resolved is match('^[A-Za-z0-9][A-Za-z0-9._+-]*\Z')
         fail_msg: "richat_version must be provided (via -e richat_version= or mainnet_rpcs.richat_version in ~/.slv/versions.yml)"
+
+    - name: Prevent standalone rollback of a paired 4.5 release
+      shell: |
+        set -euo pipefail
+        # The paired transaction publishes CLI links before the validator.
+        bin=/home/solv/.local/share/solana/install/active_release/bin
+        for path in "$bin" "$bin"/agave-* "$bin"/solana "$bin"/solana-* \
+                    /home/solv/richat-geyser/current /home/solv/librichat_plugin_agave.so /home/solv/richat; do
+          [ -L "$path" ] || [ "$path" = "$bin" ] || continue
+          resolved=$(readlink -m -- "$path")
+          case "$resolved" in
+            */agave-staging/v4.5.0/*|*/releases/*agave4.5.0-*) echo 'Use the guarded paired rollback' >&2; exit 1 ;;
+          esac
+        done
+      args:
+        executable: /bin/bash
+      when: (confirm | default('no')) == 'yes'
+      changed_when: false
+
+    - name: Deny standalone 4.5 activation
+      assert:
+        that:
+          - (confirm | default('no')) != 'yes' or (staged_richat_expected_agave != '4.5.0' and 'agave4.5' not in richat_version_resolved)
+        fail_msg: 'Use the paired Agave and Richat controller.'
 
     - name: Compute paths and flags
       set_fact:
@@ -57,7 +81,35 @@
         target_so:         "{{ richat_install_root }}/releases/{{ richat_version_resolved }}/{{ richat_lib_name }}"
         live_so_link:      "/home/solv/{{ richat_lib_name }}"
         live_current_link: "{{ richat_install_root }}/current"
-        confirmed:         "{{ (confirm | default('no')) == 'yes' }}"
+
+    # Validate the effective values: extra vars take precedence over set_fact and register.
+    - name: Bind Richat plugin and daemon activation to one release
+      assert:
+        that:
+          - richat_version_resolved == (richat_version | default(mainnet_rpcs.richat_version | default('', true), true))
+          - (staged_richat_expected_agave == '4.5.0') == ('agave4.5' in richat_version_resolved)
+          - richat_install_root == '/home/solv/richat-geyser'
+          - richat_release_dir == richat_install_root ~ '/releases/' ~ richat_version_resolved
+          - richat_lib_name == 'librichat_plugin_agave.so' and richat_daemon_name == 'richat'
+          - target_so == richat_release_dir ~ '/' ~ richat_lib_name
+          - live_so_link == '/home/solv/librichat_plugin_agave.so'
+          - live_current_link == richat_install_root ~ '/current'
+          - live_daemon == '/home/solv/richat'
+          - target_daemon_stat is not defined and live_daemon_stat is not defined
+          - do_daemon is not defined and daemon_next is not defined
+          - richat_switch_backup is not defined and switch_recovery_ready is not defined
+          - richat_pair_hook is not defined and paired_preview_receipt is not defined
+        fail_msg: Conflicting Richat activation paths or transaction inputs.
+
+    - name: Reject redirected staged Richat plugin or daemon
+      shell: |
+        set -euo pipefail
+        for path in {{ target_so | quote }} {{ (richat_release_dir ~ '/' ~ richat_daemon_name) | quote }}; do
+          test "$(readlink -m -- "$path")" = "$path" || { echo "Redirected artifact: $path" >&2; exit 1; }
+        done
+      args:
+        executable: /bin/bash
+      changed_when: false
 
     - name: Verify staged release artifact exists
       stat:
@@ -67,7 +119,7 @@
     - name: Fail if staged release artifact is missing
       assert:
         that:
-          - target_so_stat.stat.exists
+          - target_so_stat.stat.exists and target_so_stat.stat.isreg
         fail_msg: |
           No staged richat plugin found at {{ target_so }}.
           Run: ~/.slv/scripts/build-richat-staged.sh {{ inventory_hostname }} {{ richat_version_resolved }}
@@ -106,11 +158,42 @@
         executable: /bin/bash
       changed_when: false
 
+    - name: Read the independent 4.5 build receipt on the controller
+      delegate_to: localhost
+      become: false
+      check_mode: false
+      when: staged_richat_expected_agave == '4.5.0'
+      shell: |
+        set -euo pipefail
+        base={{ (lookup('env', 'HOME') ~ '/.slv/build-receipts') | quote }}
+        host={{ inventory_hostname | quote }}
+        [[ "$host" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+        label={{ richat_version_resolved | quote }}
+        receipt="$base/$host/$label.sha256"
+        test ! -L "$base" && test ! -L "$base/$host" || exit 1
+        test -f "$receipt" && test ! -L "$receipt" || { echo 'Missing or unsafe build receipt' >&2; exit 1; }
+        test "$(wc -c < "$receipt")" -eq 65
+        IFS= read -r digest < "$receipt"
+        [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+        printf '%s\n' "$digest"
+      args:
+        executable: /bin/bash
+      register: paired_preview_receipt
+      changed_when: false
+
     - name: Verify staged Richat build completion and checksums
       shell: |
         set -euo pipefail
         cd {{ richat_release_dir | quote }}
-        test ! -e .build-incomplete || { echo "Build is incomplete" >&2; exit 1; }
+        test ! -e .build-incomplete && test ! -L .build-incomplete || { echo "Build is incomplete" >&2; exit 1; }
+        {% if staged_richat_expected_agave == '4.5.0' %}
+        verify_receipt() {
+          test -f SHA256SUMS && test ! -L SHA256SUMS || exit 1
+          test "$(sha256sum < SHA256SUMS | cut -d' ' -f1)" = {{ paired_preview_receipt.stdout | quote }} ||
+            { echo 'Manifest does not match the controller build receipt' >&2; exit 1; }
+        }
+        verify_receipt
+        {% endif %}
         test -s BUILD_INFO
         test -s SHA256SUMS
         for artifact in {{ richat_lib_name }} BUILD_INFO; do
@@ -130,16 +213,32 @@
         if [ -n "$expected_interface" ]; then
           test "$interface" = "$expected_interface"
         fi
-        if [[ "$interface" == 4.[34].* || "$interface" == 5.* || "$expected_agave" == 4.[34].* ]]; then
+        if [[ "$interface" == 4.[345].* || "$interface" == 5.* || "$interface" == 6.* || "$expected_agave" == 4.[345].* ]]; then
           test -s {{ richat_daemon_name | quote }}
           awk -v artifact={{ richat_daemon_name | quote }} '$2 == artifact && length($1) == 64 {found=1} END {exit !found}' SHA256SUMS
           case "$expected_agave:$interface" in
-        {% for version, toolchain in staged_agave_toolchains.items() %}
+        {% for version, toolchain in staged_richat_toolchains.items() %}
             {{ version }}:{{ staged_agave_geyser_interfaces[version] }}{% if version.startswith('4.3.') %}|:{{ staged_agave_geyser_interfaces[version] }}{% endif %}) expected_toolchain={{ toolchain | quote }} ;;
         {% endfor %}
             *) echo "Geyser patch has not been reviewed" >&2; exit 1 ;;
           esac
           awk -v version="$expected_toolchain" '$1 == "rustc:" && $2 == "rustc" && $3 == version {found=1} END {exit !found}' BUILD_INFO
+          if [ "$expected_agave" = 4.5.0 ]; then
+            required() { awk -v key="$1:" -v expected="$2" '$1 == key { n++; if ($2 != expected || NF != 2) bad=1 } END {exit !(n == 1 && !bad)}' BUILD_INFO; }
+            required agave_version v4.5.0
+            required dirty no
+            required diagnostics removed
+            required yellowstone-grpc-proto 14.0.1
+            required quinn-proto 0.11.19
+            required quinn-udp 0.5.16
+            required lock_sha256 {{ staged_450_richat_lock | quote }}
+            required fuzz_lock_sha256 {{ staged_450_fuzz_lock | quote }}
+            required solana-transaction 6.0.0
+            required solana-message 6.0.0
+            commit=$(awk '$1 == "git_commit:" {print $2}' BUILD_INFO)
+            [[ "$commit" =~ ^[a-f0-9]{40}$ ]]
+            test {{ richat_version_resolved | quote }} = "richat-v11.0.0-agave4.5.0-clean-${commit:0:12}"
+          fi
           if [ "$expected_agave" = 4.4.1 ]; then
             awk '$1 == "agave_version:" && $2 == "v4.4.1" {found=1} END {exit !found}' BUILD_INFO
             awk '$1 == "dirty:" && $2 == "no" {found=1} END {exit !found}' BUILD_INFO
@@ -157,6 +256,10 @@
             done
           fi
         fi
+        {% if staged_richat_expected_agave == '4.5.0' %}
+        verify_receipt
+        {% endif %}
+      check_mode: false
       args:
         executable: /bin/bash
       changed_when: false
@@ -179,23 +282,29 @@
 
     - name: Read current live plugin target (full path)
       become: no
-      shell: "readlink -f {{ live_so_link }} 2>/dev/null || echo '(no live link)'"
+      shell: "readlink -f {{ live_so_link | quote }} 2>/dev/null || echo '(no live link)'"
       register: current_live_target
       changed_when: false
       failed_when: false
 
     - name: Read current 'current' symlink target
       become: no
-      shell: "readlink {{ live_current_link }} 2>/dev/null || echo '(no current link)'"
+      shell: "readlink {{ live_current_link | quote }} 2>/dev/null || echo '(no current link)'"
       register: current_current_target
       changed_when: false
       failed_when: false
 
+    - name: Report verified 4.5 staging preview
+      debug:
+        msg: 'Dry run only. Keep the complete set together with cutover-richat-pair.py.'
+      when: staged_richat_expected_agave == '4.5.0'
+
     - name: Show switch plan
+      when: staged_richat_expected_agave != '4.5.0'
       debug:
         msg: |
           ──────────────────────────────────────────────────────────────
-          RICHAT PLUGIN SWITCH PLAN  ({{ 'APPLY' if confirmed else 'DRY-RUN' }})
+          RICHAT PLUGIN SWITCH PLAN  ({{ 'APPLY' if (confirm | default('no')) == 'yes' else 'DRY-RUN' }})
           ──────────────────────────────────────────────────────────────
           Host:                  {{ inventory_hostname }}
           Currently loaded by validator (until restart):
@@ -222,11 +331,31 @@
              effect only after you run:
                sudo systemctl restart solv.service
 
-    - name: End play (DRY-RUN — no changes will be made)
-      meta: end_play
-      when: not confirmed
+    # Extra vars override set_fact. Use the same raw authorization at the write boundary.
+    - name: End preview before any live changes
+      meta: end_host
+      when: (confirm | default('no')) != 'yes' or staged_richat_expected_agave == '4.5.0' or 'agave4.5' in richat_version_resolved
 
     # ── Apply phase ────────────────────────────────────────────────────
+    - name: Inspect Richat pair startup hook
+      stat:
+        path: /etc/systemd/system/richat.service.d/42-slv-richat-pair.conf
+        follow: false
+        get_attributes: false
+        get_checksum: false
+        get_mime: false
+      register: richat_pair_hook
+      when: do_daemon | bool
+
+    - name: Reject standalone daemon replacement with a pair startup hook
+      assert:
+        that:
+          - not richat_pair_hook.stat.exists
+        fail_msg: >-
+          The Richat pair startup hook pins the live daemon checksum.
+          Use cutover-richat-pair.py to switch the daemon, plugin and hook together.
+      when: do_daemon | bool
+
     - name: Apply Richat switch with rollback protection
       block:
         - name: Allocate unique switch backup directory

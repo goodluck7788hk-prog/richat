@@ -48,9 +48,43 @@
     - name: Ensure agave version is resolved
       assert:
         that:
-          - agave_version_resolved is match('^v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$')
-          - not agave_version_resolved is match('^v4[.][34][.]') or agave_version_resolved[1:] in staged_agave_toolchains
+          - agave_version_resolved is match('^v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?\Z')
+          - not agave_version_resolved is match('^v4[.][345][.]') or agave_version_resolved[1:] in staged_agave_toolchains
         fail_msg: "agave_version must be provided (via -e agave_version= or mainnet_rpcs.version_agave in ~/.slv/versions.yml)"
+
+    - name: Prevent standalone rollback of a paired 4.5 release
+      shell: |
+        set -euo pipefail
+        # The paired transaction publishes CLI links before the validator.
+        bin=/home/solv/.local/share/solana/install/active_release/bin
+        for path in "$bin" "$bin"/agave-* "$bin"/solana "$bin"/solana-* \
+                    /home/solv/richat-geyser/current /home/solv/librichat_plugin_agave.so /home/solv/richat; do
+          [ -L "$path" ] || [ "$path" = "$bin" ] || continue
+          resolved=$(readlink -m -- "$path")
+          case "$resolved" in
+            */agave-staging/v4.5.0/*|*/releases/*agave4.5.0-*) echo 'Use the guarded paired rollback' >&2; exit 1 ;;
+          esac
+        done
+      args:
+        executable: /bin/bash
+      when: (confirm | default('no')) == 'yes'
+      changed_when: false
+
+    - name: Deny standalone 4.5 activation
+      assert:
+        that:
+          - agave_version_resolved != 'v4.5.0' or (confirm | default('no')) != 'yes'
+        fail_msg: 'Use the paired Agave and Richat controller.'
+
+    - name: Bind the Agave request to the staging and installation roots
+      assert:
+        that:
+          - agave_version_resolved == 'v' ~ (agave_version | default(mainnet_rpcs.version_agave | default('', true), true))
+          - staging_root == '/home/solv/agave-staging'
+          - active_release == '/home/solv/.local/share/solana/install/active_release'
+          - bin_layout_stat is not defined and do_link_libs is not defined
+          - paired_preview_receipt is not defined and staged_ver is not defined
+        fail_msg: Conflicting Agave switch inputs.
 
     # Detect which staging layout we're dealing with:
     #   - cargo-install-all.sh layout (preferred):  <src>/bin/agave-validator
@@ -72,12 +106,47 @@
         active_bin: "{{ active_release }}/bin"
         active_lib: "{{ active_release }}/lib"
         backup_dir: "/home/solv/active_release.bak.{{ ansible_date_time.iso8601_basic_short }}"
-        confirmed:  "{{ (confirm | default('no')) == 'yes' }}"
         layout:     "{{ 'cargo-install-all.sh (bin/)' if bin_layout_stat.stat.exists else 'cargo build (target/release/)' }}"
         # Link target/release/deps/lib*.so into active_release/lib?
         # Default: no — mainnet-rpc/install_agave.yml never linked these.
         # Set -e link_libs=yes to opt in (matches cmn/build_agave.yml).
         do_link_libs: "{{ ((link_libs | default('no')) | string | lower) in ['yes','true','1'] }}"
+
+    - name: Require the detected Agave layout for every switch path
+      assert:
+        that:
+          - agave_version_resolved != 'v4.5.0' or bin_layout_stat.stat.exists
+          - bin_src == staging_root ~ '/' ~ agave_version_resolved ~ ('/src/bin' if bin_layout_stat.stat.exists else '/src/target/release')
+          - deps_src == staging_root ~ '/' ~ agave_version_resolved ~ '/src/target/release/deps'
+          - active_bin == active_release ~ '/bin' and active_lib == active_release ~ '/lib'
+          - backup_dir == '/home/solv/active_release.bak.' ~ ansible_date_time.iso8601_basic_short
+          - ansible_date_time.iso8601_basic_short is match('^[0-9]{8}T[0-9]{6}\Z')
+        fail_msg: Conflicting Agave activation paths.
+
+    - name: Reject Agave artifact redirects outside the selected version
+      shell: |
+        set -euo pipefail
+        root={{ (staging_root ~ '/' ~ agave_version_resolved) | quote }}
+        bin={{ bin_src | quote }}
+        test "$(readlink -m -- "$bin")" = "$bin"
+        shopt -s nullglob
+        artifacts=("$bin"/agave-* "$bin"/solana "$bin"/solana-*)
+        {% if do_link_libs %}
+        deps={{ deps_src | quote }}
+        test "$(readlink -m -- "$deps")" = "$deps"
+        artifacts+=("$deps"/lib*.so)
+        {% endif %}
+        for artifact in "${artifacts[@]}"; do
+          [ -L "$artifact" ] || continue
+          resolved=$(readlink -e -- "$artifact")
+          [[ "$resolved" == "$root"/* ]] || { echo 'Artifact escapes the selected Agave tree' >&2; exit 1; }
+        done
+        {% if agave_version_resolved == 'v4.5.0' %}
+        test ! -L "$bin/agave-validator"
+        {% endif %}
+      args:
+        executable: /bin/bash
+      changed_when: false
 
     # ── Pre-flight checks ──────────────────────────────────────────────
     - name: Verify staged agave-validator exists
@@ -93,12 +162,42 @@
           No staged build found at {{ bin_src }}/agave-validator.
           Run: ~/.slv/scripts/build-agave-staged.sh {{ inventory_hostname }} {{ agave_version_resolved | regex_replace('^v','') }}
 
+    - name: Read the independent 4.5 build receipt on the controller
+      delegate_to: localhost
+      become: false
+      check_mode: false
+      when: agave_version_resolved == 'v4.5.0'
+      shell: |
+        set -euo pipefail
+        base={{ (lookup('env', 'HOME') ~ '/.slv/build-receipts') | quote }}
+        host={{ inventory_hostname | quote }}
+        [[ "$host" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+        receipt="$base/$host/agave-v4.5.0.sha256"
+        test ! -L "$base" && test ! -L "$base/$host" || exit 1
+        test -f "$receipt" && test ! -L "$receipt" || { echo 'Missing or unsafe build receipt' >&2; exit 1; }
+        test "$(wc -c < "$receipt")" -eq 65
+        IFS= read -r digest < "$receipt"
+        [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+        printf '%s\n' "$digest"
+      args:
+        executable: /bin/bash
+      register: paired_preview_receipt
+      changed_when: false
+
     - name: Verify staged Agave build completion and checksums
       shell: |
         set -euo pipefail
         cd {{ (staging_root ~ '/' ~ agave_version_resolved) | quote }}
-        test ! -e .build-incomplete || { echo "Build is incomplete" >&2; exit 1; }
-        if [[ {{ agave_version_resolved | quote }} == v4.[34].* ]] || [ -e SHA256SUMS ]; then
+        test ! -e .build-incomplete && test ! -L .build-incomplete || { echo "Build is incomplete" >&2; exit 1; }
+        {% if agave_version_resolved == 'v4.5.0' %}
+        verify_receipt() {
+          test -f SHA256SUMS && test ! -L SHA256SUMS || exit 1
+          test "$(sha256sum < SHA256SUMS | cut -d' ' -f1)" = {{ paired_preview_receipt.stdout | quote }} ||
+            { echo 'Manifest does not match the controller build receipt' >&2; exit 1; }
+        }
+        verify_receipt
+        {% endif %}
+        if [[ {{ agave_version_resolved | quote }} == v4.[345].* ]] || [ -e SHA256SUMS ]; then
           test -s BUILD_INFO
           test -s SHA256SUMS
           grep -Eq '^[a-f0-9]{64} [ *]src/bin/agave-validator$' SHA256SUMS
@@ -112,7 +211,7 @@
             artifact=${artifact#"$release_root"/}
             awk -v artifact="$artifact" '$2 == artifact && length($1) == 64 {found=1} END {exit !found}' SHA256SUMS
           done
-          if [[ {{ agave_version_resolved | quote }} == v4.[34].* ]]; then
+          if [[ {{ agave_version_resolved | quote }} == v4.[345].* ]]; then
             expected_toolchain={{ staged_agave_toolchains.get(agave_version_resolved[1:], '') | quote }}
             test -n "$expected_toolchain" || { echo "Agave patch has not been reviewed" >&2; exit 1; }
             awk -v version={{ agave_version_resolved | quote }} '$1 == "agave_version:" && $2 == version {found=1} END {exit !found}' BUILD_INFO
@@ -120,6 +219,9 @@
         {% if agave_version_resolved[1:] in staged_agave_commits %}
             awk -v commit={{ staged_agave_commits[agave_version_resolved[1:]] | quote }} '$1 == "git_commit:" && $2 == commit {found=1} END {exit !found}' BUILD_INFO
             awk -v interface={{ staged_agave_geyser_interfaces[agave_version_resolved[1:]] | quote }} '$1 == "geyser_interface:" && $2 == interface {found=1} END {exit !found}' BUILD_INFO
+        {% endif %}
+        {% if agave_version_resolved[1:] in staged_agave_lock_checksums %}
+            awk -v lock={{ staged_agave_lock_checksums[agave_version_resolved[1:]] | quote }} '$1 == "lock_sha256:" && $2 == lock {found=1} END {exit !found}' BUILD_INFO
         {% endif %}
           fi
           if [ {{ (do_link_libs | default(false) | bool) | ternary('yes', 'no') | quote }} = yes ]; then
@@ -129,17 +231,36 @@
             done
           fi
         fi
+        {% if agave_version_resolved == 'v4.5.0' %}
+        verify_receipt
+        {% endif %}
+      check_mode: false
       args:
         executable: /bin/bash
       changed_when: false
 
     - name: Read staged binary version
       become: no
-      shell: "timeout 15 {{ bin_src | quote }}/agave-validator --version"
+      shell: |
+        set -euo pipefail
+        validator={{ bin_src | quote }}/agave-validator
+        {% if agave_version_resolved == 'v4.5.0' %}
+        # Recheck as the invoking user after the separate preflight task.
+        cd {{ (staging_root ~ '/' ~ agave_version_resolved) | quote }}
+        test ! -e .build-incomplete && test ! -L .build-incomplete || exit 1
+        test -f SHA256SUMS && test ! -L SHA256SUMS || exit 1
+        test "$(readlink -e -- "$validator")" = "$PWD/src/bin/agave-validator"
+        test "$(sha256sum < SHA256SUMS | cut -d' ' -f1)" = {{ paired_preview_receipt.stdout | quote }}
+        grep -E '^[a-f0-9]{64} [ *]src/bin/agave-validator$' SHA256SUMS | sha256sum --check --strict --status -
+        {% endif %}
+        exec timeout 15 "$validator" --version
+      args:
+        executable: /bin/bash
       register: staged_ver
       changed_when: false
 
     - name: Read current active binary version (if any)
+      when: agave_version_resolved != 'v4.5.0'
       become: no
       shell: "timeout 15 {{ active_bin | quote }}/agave-validator --version 2>/dev/null || echo '(no active binary)'"
       register: active_ver
@@ -157,7 +278,7 @@
     # Written by build_agave_staged.yml since 2026-09-29 (absent on older builds).
     - name: Read staged BUILD_INFO (compile flags / rustc / target CPU)
       become: no
-      shell: "cat {{ staging_root }}/{{ agave_version_resolved }}/BUILD_INFO 2>/dev/null || echo '(no BUILD_INFO — compiler and CPU flags are not recorded)'"
+      shell: "cat {{ (staging_root ~ '/' ~ agave_version_resolved ~ '/BUILD_INFO') | quote }} 2>/dev/null || echo '(no BUILD_INFO — compiler and CPU flags are not recorded)'"
       register: staged_build_info
       changed_when: false
       failed_when: false
@@ -187,11 +308,17 @@
       changed_when: false
       when: do_link_libs
 
+    - name: Report verified 4.5 staging preview
+      debug:
+        msg: 'Dry run only. Keep the complete set together with cutover-richat-pair.py.'
+      when: agave_version_resolved == 'v4.5.0'
+
     - name: Show switch plan
+      when: agave_version_resolved != 'v4.5.0'
       debug:
         msg: |
           ──────────────────────────────────────────────────────────────
-          SWITCH PLAN  ({{ 'APPLY' if confirmed else 'DRY-RUN' }})
+          SWITCH PLAN  ({{ 'APPLY' if (confirm | default('no')) == 'yes' else 'DRY-RUN' }})
           ──────────────────────────────────────────────────────────────
           Host:           {{ inventory_hostname }}
           Active now:     {{ active_ver.stdout }}
@@ -214,9 +341,10 @@
               (default for mainnet-rpc; pass -e link_libs=yes to symlink target/release/deps/lib*.so){% endif %}
           Validator service: NOT touched (you restart it manually).
 
-    - name: End play (DRY-RUN — no changes will be made)
-      meta: end_play
-      when: not confirmed
+    # Extra vars override set_fact. Use the same raw authorization at the write boundary.
+    - name: End preview before any live changes
+      meta: end_host
+      when: (confirm | default('no')) != 'yes' or agave_version_resolved == 'v4.5.0'
 
     # ── Apply phase (only reached when confirm=yes) ────────────────────
     - name: Ensure active_release/bin exists

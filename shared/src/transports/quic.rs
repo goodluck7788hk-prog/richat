@@ -7,7 +7,7 @@ use {
     futures::stream::StreamExt,
     prost::Message,
     quinn::{
-        Connection, Endpoint, Incoming, SendStream, VarInt,
+        Connection, Endpoint, SendStream, VarInt,
         crypto::rustls::{NoInitialCipherSuite, QuicServerConfig},
     },
     richat_proto::richat::{
@@ -21,12 +21,14 @@ use {
         future::Future,
         io::{self, IoSlice},
         net::{IpAddr, Ipv4Addr, SocketAddr},
+        pin::Pin,
         sync::Arc,
+        task::{Context, Poll},
     },
     thiserror::Error,
     tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        task::{JoinError, JoinSet},
+        task::{JoinError, JoinHandle, JoinSet},
     },
     tokio_util::sync::CancellationToken,
     tracing::{error, info},
@@ -150,6 +152,33 @@ enum ConnectionError {
 #[derive(Debug)]
 pub struct QuicServer;
 
+// Dropping a bare JoinHandle detaches its task. Both the listener and each
+// supervised handler must instead cancel when their owner disappears.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl<T> Future for AbortOnDrop<T> {
+    type Output = Result<T, JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+// The callback belongs to the handler's lifetime, including task cancellation.
+struct ConnectionDropGuard<F: Fn()>(F);
+
+impl<F: Fn()> Drop for ConnectionDropGuard<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 impl QuicServer {
     pub async fn spawn(
         config: ConfigQuicServer,
@@ -162,11 +191,12 @@ impl QuicServer {
         let endpoint = config.create_endpoint()?;
         info!("start server at {}", config.endpoint);
 
-        Ok(tokio::spawn(async move {
+        Ok(AbortOnDrop(tokio::spawn(async move {
             let max_recv_streams = config.max_recv_streams;
             let max_request_size = config.max_request_size as u64;
             let x_tokens = Arc::new(config.x_tokens);
 
+            let mut connections = JoinSet::new();
             let mut id = 0;
             loop {
                 tokio::select! {
@@ -180,47 +210,76 @@ impl QuicServer {
                         let on_conn_new_cb = on_conn_new_cb.clone();
                         let on_conn_drop_cb = on_conn_drop_cb.clone();
                         let x_tokens = Arc::clone(&x_tokens);
-                        tokio::spawn(async move {
+                        connections.spawn(async move {
                             on_conn_new_cb();
-                            if let Err(error) = Self::handle_incoming(
-                                id,
-                                incoming,
-                                messages,
-                                max_recv_streams,
-                                max_request_size,
-                                x_tokens,
-                                version.create_grpc_version_info().json(),
-                            ).await {
+                            let on_drop = ConnectionDropGuard(on_conn_drop_cb);
+                            let result: Result<(), ConnectionError> = async move {
+                                let conn = incoming.await?;
+                                info!("#{id}: new connection from {:?}", conn.remote_address());
+
+                                // Supervise once per connection, outside the send loop:
+                                // an idle subscription has no write future to notice a close.
+                                let handler_conn = conn.clone();
+                                let mut handler = AbortOnDrop(tokio::spawn(async move {
+                                    let _on_drop = on_drop;
+                                    Self::handle_connection(
+                                        id,
+                                        handler_conn,
+                                        messages,
+                                        max_recv_streams,
+                                        max_request_size,
+                                        x_tokens,
+                                        version.create_grpc_version_info().json(),
+                                    ).await
+                                }));
+                                tokio::select! {
+                                    result = &mut handler => result?,
+                                    _ = conn.closed() => {
+                                        handler.0.abort();
+                                        // Join cancellation so shutdown cannot return with
+                                        // the subscription or its callback still alive.
+                                        let _ = handler.await;
+                                        Ok(())
+                                    }
+                                }
+                            }.await;
+                            if let Err(error) = result {
                                 error!("#{id}: connection failed: {error}");
                             } else {
                                 info!("#{id}: connection closed");
                             }
-                            on_conn_drop_cb();
                         });
                         id += 1;
                     }
+                    result = connections.join_next(), if !connections.is_empty() => {
+                        if let Some(Err(error)) = result {
+                            error!("quic connection task failed: {error}");
+                        }
+                    }
                     () = shutdown.cancelled() => {
-                        endpoint.close(0u32.into(), b"shutdown");
                         info!("shutdown");
                         break
                     },
                 };
             }
-        }))
+            endpoint.close(0u32.into(), b"shutdown");
+            while let Some(result) = connections.join_next().await {
+                if let Err(error) = result {
+                    error!("quic connection task failed: {error}");
+                }
+            }
+        })))
     }
 
-    async fn handle_incoming(
+    async fn handle_connection(
         id: u64,
-        incoming: Incoming,
+        conn: Connection,
         messages: impl Subscribe,
         max_recv_streams: u32,
         max_request_size: u64,
         x_tokens: Arc<HashSet<Vec<u8>>>,
         version: String,
     ) -> Result<(), ConnectionError> {
-        let conn = incoming.await?;
-        info!("#{id}: new connection from {:?}", conn.remote_address());
-
         // Read request and subscribe
         let (mut send, response, maybe_rx) = Self::handle_request(
             id,
@@ -240,6 +299,10 @@ impl QuicServer {
         send.flush().await?;
 
         let Some((recv_streams, max_backlog, mut rx)) = maybe_rx else {
+            // Keep the connection alive until the rejection is acknowledged
+            // or the peer closes it. flush() only queues QUIC stream bytes.
+            send.finish()?;
+            let _ = send.stopped().await;
             return Ok(());
         };
 
@@ -423,11 +486,20 @@ impl QuicServer {
                     )),
                 )
             }
-            // Keep the existing retryable wire code understood by older clients.
-            // Future replay is temporarily unready, never SLOT_NOT_AVAILABLE.
+            // Both conditions retry the original checkpoint with existing clients.
             Err(SubscribeError::NotInitialized | SubscribeError::SlotNotReady { .. }) => {
                 let msg = QuicSubscribeResponse {
                     error: Some(QuicSubscribeResponseError::NotInitialized as i32),
+                    version,
+                    ..Default::default()
+                };
+                (send, msg, None)
+            }
+            Err(SubscribeError::SlotEvicted { .. }) => {
+                // Existing peers recognize SLOT_NOT_AVAILABLE. No retained slot
+                // exists to populate the optional first_available_slot field.
+                let msg = QuicSubscribeResponse {
+                    error: Some(QuicSubscribeResponseError::SlotNotAvailable as i32),
                     version,
                     ..Default::default()
                 };

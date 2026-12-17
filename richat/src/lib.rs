@@ -1,6 +1,5 @@
 pub mod channel;
 pub mod config;
-pub mod evidence;
 pub mod grpc;
 pub mod metrics;
 pub mod pubsub;

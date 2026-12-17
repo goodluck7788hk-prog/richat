@@ -146,16 +146,9 @@ impl Message for RewardWrapper<'_> {
     }
 }
 
+#[inline]
 pub const fn reward_type_as_i32(reward_type: Option<RewardType>) -> i32 {
-    match reward_type {
-        None => 0,
-        Some(RewardType::Fee) => 1,
-        Some(RewardType::Rent) => 2,
-        Some(RewardType::Staking) => 3,
-        Some(RewardType::Voting) => 4,
-        Some(RewardType::DeactivatedStake) => 5,
-        Some(RewardType::VATDebit) => 6,
-    }
+    richat_proto::convert_to::create_reward_type(reward_type)
 }
 
 #[inline]
@@ -183,19 +176,36 @@ mod tests {
     #[test]
     fn reward_fidelity_preserves_enums_and_commission_bps_in_all_encoders() {
         for (reward_type, schema_type, expected_number) in [
-            (None, proto::RewardType::Unspecified, 0),
-            (Some(RewardType::Fee), proto::RewardType::Fee, 1),
-            (Some(RewardType::Rent), proto::RewardType::Rent, 2),
-            (Some(RewardType::Staking), proto::RewardType::Staking, 3),
-            (Some(RewardType::Voting), proto::RewardType::Voting, 4),
+            (None, proto::RewardType::Unspecified as i32, 0),
+            (Some(RewardType::Fee), proto::RewardType::Fee as i32, 1),
+            (Some(RewardType::Rent), proto::RewardType::Rent as i32, 2),
+            (
+                Some(RewardType::Staking),
+                proto::RewardType::Staking as i32,
+                3,
+            ),
+            (
+                Some(RewardType::Voting),
+                proto::RewardType::Voting as i32,
+                4,
+            ),
             (
                 Some(RewardType::DeactivatedStake),
-                proto::RewardType::DeactivatedStake,
+                proto::RewardType::DeactivatedStake as i32,
                 5,
             ),
-            (Some(RewardType::VATDebit), proto::RewardType::VatDebit, 6),
+            (
+                Some(RewardType::VATDebit),
+                proto::RewardType::VatDebit as i32,
+                6,
+            ),
+            (
+                Some(RewardType::BlockRevenueSharing),
+                convert_to::BLOCK_REVENUE_SHARING,
+                7,
+            ),
         ] {
-            assert_eq!(schema_type as i32, expected_number);
+            assert_eq!(schema_type, expected_number);
             assert_eq!(reward_type_as_i32(reward_type), expected_number);
             for (commission_bps, expected_commission_bps) in [
                 (None, ""),

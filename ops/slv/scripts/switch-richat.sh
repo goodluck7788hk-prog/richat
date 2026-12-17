@@ -37,6 +37,8 @@ If the release includes a daemon binary, also replace /home/solv/richat
 with a timestamped backup and atomic rename. No service is restarted.
 All releases require completed BUILD_INFO + SHA256SUMS verification.
 Agave 4.4.1 requires interface 5.0.0 / Rust 1.98.1 and clean audited metadata.
+Hosts with a Richat pair startup hook require a paired cutover for a changed
+daemon. See the cutover-richat-pair.py workflow in ~/.slv/UPGRADE.md.
 
 Arguments:
   <host>       Inventory hostname (e.g. example-rpc)
@@ -81,6 +83,11 @@ if [[ -n "$VERSION_ARG" && ! "$VERSION_ARG" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]];
   exit 1
 fi
 
+if [[ "$VERSION_ARG" == *agave4.5* && "$APPLY" == yes ]]; then
+  echo "Use cutover-richat-pair.py for Agave 4.5 and Richat" >&2
+  exit 1
+fi
+
 INV=~/.slv/inventory.mainnet.rpcs.yml
 ANSIBLE_BASE=~/.slv/template/2026.5.1.1510/ansible
 PLAYBOOK="$ANSIBLE_BASE/mainnet-rpc/switch_richat_staged.yml"
@@ -111,7 +118,6 @@ if [[ "$APPLY" == "yes" ]]; then
   echo "==> Neither service will be restarted (do that manually)"
 else
   echo "==> DRY-RUN mode: no changes will be made"
-  echo "==> To actually swap symlinks, re-run with --apply"
 fi
 
 if [[ -n "$VERSION_ARG" ]]; then
@@ -123,6 +129,16 @@ echo "==> Playbook: $PLAYBOOK"
 echo
 
 ansible-playbook -i "$INV" "$PLAYBOOK" --limit "$HOST" "${EXTRA_ARGS[@]}"
+if [[ "$VERSION_ARG" == *agave4.5* ]]; then
+  echo "Preview only. Use cutover-richat-pair.py for the paired 4.5 transition."
+  exit 0
+fi
+
+
+if [[ "$APPLY" != "yes" && -z "$VERSION_ARG" ]]; then
+  echo "Check the resolved target. Agave 4.5 requires cutover-richat-pair.py."
+  exit 0
+fi
 
 if [[ "$APPLY" != "yes" ]]; then
   echo

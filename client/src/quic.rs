@@ -430,6 +430,33 @@ impl QuicClient {
         replay_from_slot: Option<Slot>,
         filter: Option<RichatFilter>,
     ) -> Result<QuicClientStream, SubscribeError> {
+        self.subscribe_with_idle_timeout(replay_from_slot, filter, None)
+            .await
+    }
+
+    /// Bound opening the control stream, exchanging the subscription request
+    /// and accepting each data stream independently. Quinn only exposes a uni
+    /// stream on its first write, so a healthy peer can take several idle
+    /// intervals to expose all readers.
+    pub async fn subscribe_with_idle_timeout(
+        self,
+        replay_from_slot: Option<Slot>,
+        filter: Option<RichatFilter>,
+        idle_timeout: Option<Duration>,
+    ) -> Result<QuicClientStream, SubscribeError> {
+        async fn setup_step<T, E: Into<SubscribeError>>(
+            idle_timeout: Option<Duration>,
+            step: impl Future<Output = Result<T, E>>,
+        ) -> Result<T, SubscribeError> {
+            match idle_timeout {
+                Some(limit) => tokio::time::timeout(limit, step)
+                    .await
+                    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?,
+                None => step.await,
+            }
+            .map_err(Into::into)
+        }
+
         let message = QuicSubscribeRequest {
             x_token: self.x_token,
             recv_streams: self.recv_streams,
@@ -439,16 +466,18 @@ impl QuicClient {
         }
         .encode_to_vec();
 
-        let (mut send, mut recv) = self.conn.open_bi().await?;
-        send.write_u64(message.len() as u64).await?;
-        send.write_all(&message).await?;
-        send.flush().await?;
-
-        let version = SubscribeError::parse_quic_response(&mut recv).await?;
+        let (mut send, mut recv) = setup_step(idle_timeout, self.conn.open_bi()).await?;
+        let version = setup_step(idle_timeout, async {
+            send.write_u64(message.len() as u64).await?;
+            send.write_all(&message).await?;
+            send.flush().await?;
+            SubscribeError::parse_quic_response(&mut recv).await
+        })
+        .await?;
 
         let mut readers = Vec::with_capacity(self.recv_streams as usize);
         for _ in 0..self.recv_streams {
-            let stream = self.conn.accept_uni().await?;
+            let stream = setup_step(idle_timeout, self.conn.accept_uni()).await?;
             readers.push(QuicClientStreamReader::Init {
                 stream: Some(stream),
             });
@@ -581,7 +610,9 @@ impl Stream for QuicClientStreamReader {
         loop {
             match self.as_mut().project() {
                 QuicClientStreamReaderProj::Init { stream } => {
-                    let stream = stream.take().unwrap();
+                    let Some(stream) = stream.take() else {
+                        return Poll::Ready(None);
+                    };
                     let future = QuicClient::recv(stream).boxed();
                     self.set(Self::Read { future })
                 }
@@ -594,6 +625,8 @@ impl Stream for QuicClientStreamReader {
                             Some(Ok((msg_id, buffer)))
                         }
                         Err(error) => {
+                            // The completed read cannot be polled again during reconnect.
+                            self.set(Self::Init { stream: None });
                             if error.is_eof() {
                                 None
                             } else {
@@ -604,5 +637,22 @@ impl Stream for QuicClientStreamReader {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn closed_quic_reader_reports_error_once_then_ends() {
+        let mut reader = QuicClientStreamReader::Read {
+            future: async { Err(ReceiveError::Closed) }.boxed(),
+        };
+        assert!(matches!(
+            reader.next().await,
+            Some(Err(ReceiveError::Closed))
+        ));
+        assert!(reader.next().await.is_none());
     }
 }

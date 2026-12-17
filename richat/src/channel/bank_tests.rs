@@ -418,7 +418,13 @@ fn expired_history_cannot_be_recreated_from_only_a_late_footer() {
         message.slot = slot;
         push(&mut sender, "one", update);
     }
-    assert!(!messages.shared_processed.slots_lock().contains_key(&100));
+    assert!(
+        !messages
+            .shared_processed
+            .slots_lock()
+            .heads
+            .contains_key(&100)
+    );
     sender.processed.bytes_max = 1_048_576;
     push(
         &mut sender,

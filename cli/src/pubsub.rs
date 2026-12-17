@@ -166,6 +166,8 @@ impl ArgsAppPubSub {
                     } => {
                         let filter = match (all, all_with_votes, !mentions.is_empty()) {
                             (true, false, false) => RpcTransactionLogsFilter::All,
+                            #[allow(deprecated)]
+                            // Preserve the legacy allWithVotes JSON-RPC contract.
                             (false, true, false) => RpcTransactionLogsFilter::AllWithVotes,
                             (false, false, true) => RpcTransactionLogsFilter::Mentions(mentions),
                             _ => anyhow::bail!(

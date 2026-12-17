@@ -1,14 +1,11 @@
 //! Source ownership regressions against real native/Dragon's Mouth transports.
 //! No dependency patches, global subscriber, external network or release hooks.
 use {
-    super::{
-        incident_20261107::{WireProgress, relay_connection},
-        *,
-    },
-    crate::evidence::Timing,
-    std::sync::atomic::Ordering,
+    super::*,
+    std::sync::atomic::{AtomicUsize, Ordering},
     tokio::{
-        net::TcpListener as AsyncTcpListener,
+        io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+        net::{TcpListener as AsyncTcpListener, TcpStream},
         sync::mpsc,
         task::{AbortHandle, JoinSet},
     },
@@ -296,39 +293,36 @@ async fn keepalive_after_setup(protocol: Protocol) {
 async fn cancellation(protocol: Protocol, full_fifo: bool) {
     let mut fixture = Fixture::start(protocol).await;
     let (config, general) = SubscriptionConfig::new(fixture.source.clone());
-    let recorder = Recorder::new(true);
-    let evidence = recorder.source("lifecycle", 1).unwrap();
-    let receiver = Subscription::subscribe_instrumented(
-        "lifecycle",
-        config,
-        &general,
-        None,
-        None,
-        Some(evidence.clone()),
-    )
-    .await
-    .unwrap();
-    establish_delivery(&mut fixture, &receiver).await;
-    if full_fifo {
-        for value in 130..134 {
-            fixture.send(value);
-        }
-        // Observe an actual pending FIFO send using the existing evidence API.
-        timeout(Duration::from_secs(3), async {
-            while !evidence
-                .observation()
-                .ingress_operation
-                .is_some_and(|op| op.timing == Timing::Enqueue as usize)
-            {
-                sleep(Duration::from_millis(1)).await;
-            }
-        })
+    let pending = Arc::new(tokio::sync::Notify::new());
+    let receiver = FIFO_SEND_PENDING
+        .scope(
+            pending.clone(),
+            Subscription::subscribe("lifecycle", config, &general, None, None),
+        )
         .await
-        .expect("did not establish a full-FIFO wait");
+        .unwrap();
+    establish_delivery(&mut fixture, &receiver).await;
+    // Keep the channel open so disconnecting the last reader cannot rescue
+    // a blocked send if SourceReceiver stops aborting the ingress task.
+    let held = full_fifo.then(|| receiver.rx.clone());
+    if full_fifo {
+        let blocked = pending.notified();
+        fixture.send(130);
+        fixture.send(131);
+        timeout(Duration::from_secs(3), blocked)
+            .await
+            .expect("second FIFO send never returned Pending");
+        assert!(receiver.rx.is_full());
     }
     assert!(!fixture.relay.is_finished());
     drop(receiver);
     let closed = fixture.wait_closed().await;
+    if let Some(rx) = held {
+        assert!(
+            rx.is_disconnected(),
+            "blocked FIFO sender survived cancellation"
+        );
+    }
     fixture.stop().await;
     assert!(
         closed,
@@ -416,4 +410,65 @@ async fn idle_timeout_releases_client_before_receiver_drop() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dragons_mouth_idle_timeout_releases_client_before_receiver_drop() {
     end_releases_client(Protocol::DragonsMouth, false).await;
+}
+
+// Loopback test peer. Count only PING/ACK to verify keepalive after setup.
+#[derive(Default)]
+struct WireProgress {
+    pings: AtomicUsize,
+    ping_acks: AtomicUsize,
+}
+
+async fn relay_frames(
+    mut reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+    progress: Arc<WireProgress>,
+) -> anyhow::Result<()> {
+    loop {
+        let mut header = [0; 9];
+        reader.read_exact(&mut header).await?;
+        let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+        if header[3] == 6 {
+            anyhow::ensure!(length == 8);
+            let count = if header[4] & 1 == 0 {
+                &progress.pings
+            } else {
+                &progress.ping_acks
+            };
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        writer.write_all(&header).await?;
+        let mut data = (&mut reader).take(length as u64);
+        anyhow::ensure!(tokio::io::copy(&mut data, &mut writer).await? == length as u64);
+    }
+}
+async fn relay_connection(
+    listener: AsyncTcpListener,
+    upstream: std::net::SocketAddr,
+    client_progress: Arc<WireProgress>,
+    server_progress: Arc<WireProgress>,
+    shutdown: CancellationToken,
+) -> anyhow::Result<()> {
+    let relay = async {
+        let (mut client, _) = listener.accept().await?;
+        let mut server = TcpStream::connect(upstream).await?;
+        client.set_nodelay(true)?;
+        server.set_nodelay(true)?;
+        let mut preface = [0; 24];
+        client.read_exact(&mut preface).await?;
+        anyhow::ensure!(&preface == b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        server.write_all(&preface).await?;
+        let (client_read, client_write) = client.into_split();
+        let (server_read, server_write) = server.into_split();
+        tokio::try_join!(
+            relay_frames(client_read, server_write, client_progress),
+            relay_frames(server_read, client_write, server_progress)
+        )?;
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => Ok(()),
+        result = relay => result,
+    }
 }

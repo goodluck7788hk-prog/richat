@@ -34,23 +34,40 @@ use {
 #[path = "stability_tests.rs"]
 mod stability;
 
-#[path = "evidence_pipeline_tests.rs"]
-mod evidence_pipeline;
+#[path = "future_replay_tests.rs"]
+mod future_replay;
 
-#[path = "incident_20261027_tests.rs"]
-mod incident_20261027;
-
-#[path = "ingress_progress_tests.rs"]
-mod ingress_progress;
-
-#[path = "incident_20261107_tests.rs"]
-mod incident_20261107;
+#[path = "fifo_regression_tests.rs"]
+mod fifo_regression;
 
 #[path = "lifecycle_tests.rs"]
 mod lifecycle;
 
-#[path = "future_replay_tests.rs"]
-mod future_replay;
+#[path = "ingress_progress_tests.rs"]
+mod ingress_progress;
+
+tokio::task_local! {
+    pub(super) static FIFO_SEND_PENDING: Arc<tokio::sync::Notify>;
+}
+
+pub(super) async fn observe_fifo_send<T>(
+    send: impl Future<Output = T>,
+    pending: Option<&tokio::sync::Notify>,
+) -> T {
+    let Some(pending) = pending else {
+        return send.await;
+    };
+    let mut send = std::pin::pin!(send);
+    std::future::poll_fn(|cx| {
+        let result = send.as_mut().poll(cx);
+        if result.is_pending() {
+            // Only wake waiters registered since the readiness markers drained.
+            pending.notify_waiters();
+        }
+        result
+    })
+    .await
+}
 
 #[derive(Clone)]
 struct ReplayUpstream {

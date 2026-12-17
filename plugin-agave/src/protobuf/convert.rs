@@ -102,7 +102,7 @@ fn create_rewards(rewards: &[Reward<'_>]) -> Vec<proto::Reward> {
             pubkey: reward.pubkey.to_owned(),
             lamports: reward.lamports,
             post_balance: reward.post_balance,
-            reward_type: convert_to::create_reward_type(reward.reward_type) as i32,
+            reward_type: convert_to::create_reward_type(reward.reward_type),
             commission: reward.commission.map(|c| c.to_string()).unwrap_or_default(),
             commission_bps: reward
                 .commission_bps

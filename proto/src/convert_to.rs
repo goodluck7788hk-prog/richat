@@ -232,7 +232,7 @@ pub fn create_reward(reward: &Reward) -> proto::Reward {
         pubkey: reward.pubkey.clone(),
         lamports: reward.lamports,
         post_balance: reward.post_balance,
-        reward_type: create_reward_type(reward.reward_type) as i32,
+        reward_type: create_reward_type(reward.reward_type),
         commission: reward.commission.map(|c| c.to_string()).unwrap_or_default(),
         commission_bps: reward
             .commission_bps
@@ -241,15 +241,23 @@ pub fn create_reward(reward: &Reward) -> proto::Reward {
     }
 }
 
-pub const fn create_reward_type(reward_type: Option<RewardType>) -> proto::RewardType {
+// Yellowstone 14.0.1 does not name wire value 7. Use the raw prost i32
+// so both encoders preserve Agave's confirmed_block.proto discriminants.
+pub const BLOCK_REVENUE_SHARING: i32 = 7;
+const _: () = assert!(RewardType::VARIANTS.len() == 7);
+
+#[inline]
+pub const fn create_reward_type(reward_type: Option<RewardType>) -> i32 {
     match reward_type {
-        None => proto::RewardType::Unspecified,
-        Some(RewardType::Fee) => proto::RewardType::Fee,
-        Some(RewardType::Rent) => proto::RewardType::Rent,
-        Some(RewardType::Staking) => proto::RewardType::Staking,
-        Some(RewardType::Voting) => proto::RewardType::Voting,
-        Some(RewardType::DeactivatedStake) => proto::RewardType::DeactivatedStake,
-        Some(RewardType::VATDebit) => proto::RewardType::VatDebit,
+        None => 0,
+        Some(RewardType::Fee) => 1,
+        Some(RewardType::Rent) => 2,
+        Some(RewardType::Staking) => 3,
+        Some(RewardType::Voting) => 4,
+        Some(RewardType::DeactivatedStake) => 5,
+        Some(RewardType::VATDebit) => 6,
+        Some(RewardType::BlockRevenueSharing) => BLOCK_REVENUE_SHARING,
+        Some(_) => 0, // Non-exhaustive. The build assertion above pins the variant set.
     }
 }
 

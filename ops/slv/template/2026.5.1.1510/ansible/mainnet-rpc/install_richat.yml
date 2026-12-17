@@ -28,8 +28,8 @@
     - name: Refuse the legacy tag-clone route for Agave 4.3
       assert:
         that:
-          - richat_version_resolved is not search('agave4[.][34](?:[.]|$|[-+])')
-          - "[solana_version | default(''), agave_version | default(''), version_agave | default(''), (mainnet_rpcs | default({})).get('version_agave', '')] | map('regex_replace', '^v', '') | select('match', '^4[.][34][.]') | list | length == 0"
+          - richat_version_resolved is not search('agave4[.][345](?:[.]|$|[-+])')
+          - "[solana_version | default(''), agave_version | default(''), version_agave | default(''), (mainnet_rpcs | default({})).get('version_agave', '')] | map('regex_replace', '^v', '') | select('match', '^4[.][345][.]') | list | length == 0"
         fail_msg: >-
           Agave 4.3/4.4 builds must use the reviewed local Richat source
           through the reviewed staged build flow. This legacy installer clones

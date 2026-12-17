@@ -1185,6 +1185,22 @@ struct MessagesCacheItem {
 mod stability_tests;
 
 #[cfg(test)]
+pub(crate) fn replay_test_server(
+    messages: Messages,
+    shutdown: CancellationToken,
+    replay_budget: usize,
+) -> (GrpcServer, crate::util::SpawnedThread) {
+    let mut server = stability_tests::server();
+    server.backlog_metrics = backlog::BacklogMetrics::new(messages.clone());
+    server.messages = messages;
+    server.shutdown = shutdown.clone();
+    server.subscribe_messages_replay_len_max = replay_budget;
+    let worker = server.clone();
+    let thread = std::thread::spawn(move || worker.worker_messages(0, 16, 32, 4, shutdown));
+    (server, ("replay-test-live".into(), Some(thread)))
+}
+
+#[cfg(test)]
 mod backlog_tests;
 
 #[cfg(test)]

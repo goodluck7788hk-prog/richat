@@ -29,6 +29,8 @@ pub enum SubscribeError {
     NotInitialized,
     #[error("replay from slot is not available, lowest available: {0}")]
     ReplayFromSlotNotAvailable(u64),
+    #[error("requested replay history is no longer available")]
+    ReplayUnavailable,
     #[error("request is too large")]
     RequestSizeTooLarge,
     #[error("x-token required")]
@@ -54,7 +56,10 @@ impl SubscribeError {
                 }
                 Ok(QuicSubscribeResponseError::NotInitialized) => SubscribeError::NotInitialized,
                 Ok(QuicSubscribeResponseError::SlotNotAvailable) => {
-                    SubscribeError::ReplayFromSlotNotAvailable(response.first_available_slot())
+                    match response.first_available_slot {
+                        Some(slot) => SubscribeError::ReplayFromSlotNotAvailable(slot),
+                        None => SubscribeError::ReplayUnavailable,
+                    }
                 }
                 Ok(QuicSubscribeResponseError::RequestSizeTooLarge) => {
                     SubscribeError::RequestSizeTooLarge
@@ -104,5 +109,42 @@ impl ReceiveError {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn replay_response(first_available_slot: Option<u64>) -> SubscribeError {
+        let response = QuicSubscribeResponse {
+            error: Some(QuicSubscribeResponseError::SlotNotAvailable as i32),
+            first_available_slot,
+            ..Default::default()
+        };
+        let payload = response.encode_to_vec();
+        let mut wire = (payload.len() as u64).to_be_bytes().to_vec();
+        wire.extend_from_slice(&payload);
+        SubscribeError::parse_quic_response(&mut wire.as_slice())
+            .await
+            .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn replay_error_preserves_an_available_slot_including_zero() {
+        for available in [0, 5, u64::MAX] {
+            assert!(matches!(
+                replay_response(Some(available)).await,
+                SubscribeError::ReplayFromSlotNotAvailable(slot) if slot == available
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_error_without_a_complete_slot_does_not_invent_slot_zero() {
+        assert!(matches!(
+            replay_response(None).await,
+            SubscribeError::ReplayUnavailable
+        ));
     }
 }

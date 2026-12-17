@@ -507,3 +507,8 @@ mod cpu_affinity_tests {
         .unwrap();
     }
 }
+
+/// Read legacy boolean keys without retaining state or enabling instrumentation.
+pub fn discard_legacy_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    bool::deserialize(deserializer).map(drop)
+}

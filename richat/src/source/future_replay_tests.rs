@@ -1,4 +1,4 @@
-//! Producer restart below the retained daemon checkpoint, over real transports.
+//! Producer restart and ring overrun at the daemon checkpoint, over real transports.
 use {
     super::*,
     agave_geyser_plugin_interface::geyser_plugin_interface::{
@@ -10,6 +10,7 @@ use {
         protobuf::{ProtobufEncoder, ProtobufMessage},
     },
     richat_shared::transports::quic::{ConfigQuicServer, QuicServer},
+    std::sync::atomic::{AtomicUsize, Ordering},
     tokio::task::JoinSet,
 };
 
@@ -19,10 +20,10 @@ enum Protocol {
     Quic,
 }
 
-fn plugin() -> PluginSender {
+fn plugin(max_messages: usize) -> PluginSender {
     PluginSender::new(
         PluginConfig {
-            max_messages: 64,
+            max_messages,
             max_bytes: 1_048_576,
             ..Default::default()
         },
@@ -64,6 +65,109 @@ fn publish_account(plugin: &PluginSender, number: Slot, version: u64) {
 }
 
 #[derive(Clone)]
+struct BurstingPlugin {
+    plugin: PluginSender,
+    requests: Arc<Mutex<Vec<Option<Slot>>>>,
+    lagged: Arc<AtomicUsize>,
+}
+
+impl Subscribe for BurstingPlugin {
+    fn subscribe(
+        &self,
+        requested: Option<Slot>,
+        filter: Option<RichatFilter>,
+    ) -> Result<RecvStream, TransportSubscribeError> {
+        let mut requests = self.requests.lock().unwrap();
+        requests.push(requested);
+        let first = requests.len() == 1;
+        drop(requests);
+        let stream = self.plugin.subscribe(requested, filter)?;
+        // Overwrite the subscribed cursor before the transport can poll it.
+        if first {
+            for number in 104..=120 {
+                publish_slot(&self.plugin, number);
+            }
+        }
+        let lagged = self.lagged.clone();
+        Ok(stream
+            .inspect(move |item| {
+                if matches!(item, Err(RecvError::Lagged)) {
+                    lagged.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+            .boxed())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actual_plugin_overrun_then_rejected_replay_fails_without_downstream_clients() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let shutdown = CancellationToken::new();
+    let _cancel_on_drop = shutdown.clone().drop_guard();
+    let plugin = plugin(4);
+    for number in 100..=103 {
+        publish_slot(&plugin, number);
+    }
+    let upstream = BurstingPlugin {
+        plugin,
+        requests: Arc::new(Mutex::new(Vec::new())),
+        lagged: Arc::new(AtomicUsize::new(0)),
+    };
+    let address = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let server = GrpcServer::spawn(
+        ConfigGrpcServer {
+            endpoint: address,
+            ..Default::default()
+        },
+        upstream.clone(),
+        || {},
+        || {},
+        VERSION,
+        shutdown.clone(),
+    )
+    .await
+    .unwrap();
+    let server_task = tokio::spawn(server);
+    let config = config(format!("http://{address}"), MessageParserEncoding::Prost);
+    let (mut messages, threads) = Messages::new(
+        MessageParserEncoding::Prost,
+        config.config,
+        false,
+        false,
+        false,
+        shutdown.clone(),
+    )
+    .unwrap();
+    assert!(threads.is_empty());
+    let (_, replay) = messages.to_sender(1).unwrap();
+    replay.store(101);
+    let mut subscriptions = Subscriptions::new(config.sources, replay.clone())
+        .await
+        .unwrap();
+    let result = timeout(Duration::from_secs(5), subscriptions.next()).await;
+    drop(subscriptions);
+    assert_eq!(upstream.lagged.load(Ordering::Relaxed), 1);
+    shutdown.cancel();
+    timeout(Duration::from_secs(5), server_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        result.unwrap(),
+        Some(Err(ReceiveError::ReplayFailed))
+    ));
+    assert_eq!(replay.load(), Some(101));
+    assert_eq!(
+        *upstream.requests.lock().unwrap(),
+        vec![Some(101), Some(101)]
+    );
+}
+
+#[derive(Clone)]
 struct RestartablePlugin {
     current: Arc<Mutex<PluginSender>>,
     requests: Arc<Mutex<Vec<Option<Slot>>>>,
@@ -94,7 +198,7 @@ async fn restart_below_checkpoint(protocol: Protocol, channel_size: usize, finis
     let _guard = shutdown.clone().drop_guard();
     // JoinSet aborts owned servers even if an assertion fails.
     let mut tasks = JoinSet::new();
-    let previous = plugin();
+    let previous = plugin(64);
     publish_slot(&previous, 101);
     publish_account(&previous, 101, 7);
     let upstream = RestartablePlugin {
@@ -183,7 +287,7 @@ async fn restart_below_checkpoint(protocol: Protocol, channel_size: usize, finis
             .unwrap();
         sender.push(mode, name, message).unwrap();
     }
-    let recovering = plugin();
+    let recovering = plugin(64);
     publish_slot(&recovering, 100);
     *upstream.current.lock().unwrap() = recovering.clone();
     previous.close();
@@ -237,9 +341,16 @@ async fn restart_below_checkpoint(protocol: Protocol, channel_size: usize, finis
         match finish {
             Finish::Gap => publish_slot(&recovering, 102),
             Finish::Evicted => {
-                for slot in 101..=170 {
+                // Starting with 100, evict 100 and 101. The late 101 then
+                // displaces 99, so this eviction alone cannot erase its new
+                // index. Only the retained eviction boundary rejects it.
+                let recovering = upstream.current.lock().unwrap();
+                for slot in [101, 99].into_iter().chain(102..=164) {
                     publish_slot(&recovering, slot);
                 }
+                publish_account(&recovering, 101, 9);
+                // Check the next complete slot here. The transport below must reject 101.
+                assert!(recovering.subscribe(Some(102), None).is_ok());
             }
             Finish::NonmonotonicEviction => {
                 publish_slot(&recovering, 101);
@@ -348,6 +459,10 @@ async fn future_replay_that_becomes_a_numeric_gap_is_fatal() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn future_replay_that_is_evicted_before_retry_is_fatal() {
     restart_below_checkpoint(Protocol::Native, 1, Finish::Evicted).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn future_replay_quic_rejects_late_suffix_after_eviction() {
+    restart_below_checkpoint(Protocol::Quic, 1, Finish::Evicted).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn future_replay_nonmonotonic_eviction_is_still_fatal() {

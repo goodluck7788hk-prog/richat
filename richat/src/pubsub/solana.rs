@@ -248,7 +248,8 @@ impl SubscribeConfig {
                 Ok(SubscribeConfig::Logs {
                     kind: match filter {
                         RpcTransactionLogsFilter::All => LogsSubscriptionKind::All,
-                        RpcTransactionLogsFilter::AllWithVotes => {
+                        #[allow(deprecated)] // Preserve the legacy allWithVotes JSON-RPC contract.
+RpcTransactionLogsFilter::AllWithVotes => {
                             LogsSubscriptionKind::AllWithVotes
                         }
                         RpcTransactionLogsFilter::Mentions(keys) => {

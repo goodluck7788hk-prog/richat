@@ -1,3 +1,5 @@
+> Historical 4.4.1 repair record. The [4.5.0 candidate](AGAVE-450.md) keeps the functional fixes and removes the incident recorder.
+
 # Producer restart below the reconnect checkpoint
 
 Local repair on `agave-4.4.1`, based on `c027142`, 2026-11-15.

@@ -1,3 +1,5 @@
+> Historical 4.4.1 repair record. The [4.5.0 candidate](AGAVE-450.md) keeps the functional fixes and removes the incident recorder.
+
 # Daemon source lifecycle repair — 2026-11-15
 
 This repair was developed on the official `agave-4.4.1` checkout,

@@ -46,6 +46,8 @@
     # Per-version src checkout under richat-staging/ so concurrent versions
     # don't trample each other.
     staging_root: "/home/solv/richat-staging"
+    richat_target_dir: >-
+      {{ paired_target.path if staged_richat_expected_agave == '4.5.0' else richat_src_dir ~ '/target' }}
 
   tasks:
     - name: Resolve richat release label (overridable via -e richat_version=)
@@ -55,7 +57,7 @@
     - name: Ensure richat_version is provided
       assert:
         that:
-          - richat_version_resolved is match('^[A-Za-z0-9][A-Za-z0-9._+-]*$')
+          - richat_version_resolved is match('^[A-Za-z0-9][A-Za-z0-9._+-]*\Z')
         fail_msg: "richat_version must be provided (via -e richat_version= or mainnet_rpcs.richat_version in ~/.slv/versions.yml)"
 
     - name: Compute staging paths
@@ -65,6 +67,33 @@
         live_so_link: "/home/solv/{{ richat_lib_name }}"
         live_current_link: "{{ richat_install_root }}/current"
 
+    # Extra vars can shadow both facts and registered results, including tempfile.path.
+    - name: Bind Richat checkout and publication to the requested release
+      assert:
+        that:
+          - richat_version_resolved == (richat_version | default(mainnet_rpcs.richat_version | default('', true), true))
+          - (staged_richat_expected_agave == '4.5.0') == ('agave4.5' in richat_version_resolved)
+          - staging_root == '/home/solv/richat-staging'
+          - richat_install_root == '/home/solv/richat-geyser'
+          - richat_src_dir == staging_root ~ '/' ~ richat_version_resolved ~ '/src'
+          - richat_release_dir == richat_install_root ~ '/releases/' ~ richat_version_resolved
+          - richat_lib_name == 'librichat_plugin_agave.so' and richat_daemon_name == 'richat'
+          - live_so_link == '/home/solv/librichat_plugin_agave.so'
+          - live_current_link == richat_install_root ~ '/current'
+          - paired_target is not defined and artifact_stat is not defined and build_info is not defined
+        fail_msg: Conflicting Richat staging paths or build results.
+
+    - name: Reject redirected Richat staging paths before sync or publication
+      shell: |
+        set -euo pipefail
+        release={{ richat_release_dir | quote }}
+        for path in {{ richat_src_dir | quote }} "$release"/{librichat_plugin_agave.so,richat,.build-incomplete,BUILD_INFO{,.tmp},SHA256SUMS{,.tmp}}; do
+          test "$(readlink -m -- "$path")" = "$path" || { echo "Redirected staging path: $path" >&2; exit 1; }
+        done
+      args:
+        executable: /bin/bash
+      changed_when: false
+
     # ── Local source provenance (controller side) ───────────────────────────
     - name: Inspect local richat source tree
       delegate_to: localhost
@@ -72,7 +101,7 @@
       run_once: true
       shell: |
         set -e
-        cd "{{ richat_local_src }}"
+        cd {{ richat_local_src | quote }}
         if [ ! -d .git ] || [ -L .git ] || [ -f .git/commondir ] || [ -s .git/objects/info/alternates ]; then
           echo "richat_local_src must have a self-contained .git directory; linked worktrees, symlinks and external object alternates cannot be rsynced for builds" >&2
           exit 1
@@ -125,11 +154,28 @@
           - src_facts.geyser_interface is match('^[0-9]+[.][0-9]+[.][0-9]+$')
           - "'agave' not in richat_version_resolved or staged_richat_expected_agave | length > 0"
           - staged_richat_expected_agave | length == 0 or staged_richat_expected_interface == src_facts.geyser_interface
-          - not staged_richat_expected_agave is match('^4[.][34][.]') or staged_richat_expected_agave in staged_agave_toolchains
-          - not src_facts.geyser_interface is match('^(4[.][34]|5)[.]') or src_facts.geyser_interface in staged_agave_geyser_interfaces.values()
+          - not staged_richat_expected_agave is match('^4[.][345][.]') or staged_richat_expected_agave in staged_richat_toolchains
+          - not src_facts.geyser_interface is match('^(4[.][345]|5|6)[.]') or src_facts.geyser_interface in staged_agave_geyser_interfaces.values()
+          - not src_facts.geyser_interface.startswith('6.') or staged_richat_expected_agave == '4.5.0'
           - not src_facts.geyser_interface.startswith('5.') or staged_richat_expected_agave == '4.4.1'
-          - src_facts.geyser_interface not in staged_agave_geyser_interfaces.values() or src_facts.toolchain == staged_agave_toolchains.get(staged_richat_expected_agave or src_facts.geyser_interface, '')
+          - src_facts.geyser_interface not in staged_agave_geyser_interfaces.values() or src_facts.toolchain == staged_richat_toolchains.get(staged_richat_expected_agave or src_facts.geyser_interface, '')
         fail_msg: "Release label, Geyser dependency and pinned Rust toolchain do not match."
+
+    - name: Check paired 4.5 source ancestry, both reviewed locks and clean configuration
+      delegate_to: localhost
+      become: false
+      run_once: true
+      command:
+        argv:
+          - python3
+          - "{{ lookup('env', 'HOME') }}/.slv/scripts/agave450.py"
+          - "{{ richat_local_src }}"
+          - --label
+          - "{{ richat_version_resolved }}"
+          - --commit
+          - "{{ src_facts.commit }}"
+      when: staged_richat_expected_agave == '4.5.0'
+      changed_when: false
 
     - name: Validate QUIC dependency safety
       assert:
@@ -158,7 +204,7 @@
       changed_when: false
 
     - name: Refuse to overwrite the release that is live right now
-      shell: "readlink -f {{ live_current_link }} 2>/dev/null || true"
+      shell: "readlink -f {{ live_current_link | quote }} 2>/dev/null || true"
       register: live_release_dir
       changed_when: false
 
@@ -266,14 +312,14 @@
 
     # rsync from the controller (ssh alias = inventory_hostname). .git is kept
     # because plugin-agave/build.rs calls git_version!() (fails without it).
-    # target/ is excluded both ways so incremental rebuilds keep their cache.
+    # Legacy builds keep the target/ cache. Paired builds use a fresh sibling.
     - name: Sync local richat source to the host (rsync, incl. .git)
       delegate_to: localhost
       become: false
       shell: >-
         rsync -az --delete --exclude target/
         -e 'ssh -o ConnectTimeout=15'
-        "{{ richat_local_src }}/" "{{ inventory_hostname }}:{{ richat_src_dir }}/"
+        {{ (richat_local_src ~ '/') | quote }} {{ (inventory_hostname ~ ':' ~ richat_src_dir ~ '/') | quote }}
       args:
         executable: /bin/bash
       changed_when: true
@@ -292,6 +338,13 @@
         cd {{ richat_src_dir | quote }}
         test "$(git rev-parse HEAD)" = {{ src_facts.commit | quote }}
         test "$(sha256sum Cargo.lock | cut -d' ' -f1)" = {{ src_facts.lock_sha256 | quote }}
+        {% if staged_richat_expected_agave == '4.5.0' %}
+        test "$(git rev-parse HEAD)" = {{ src_facts.commit | quote }}
+        status=$(git status --porcelain --untracked-files=all)
+        test -z "$status"
+        test "$(sha256sum plugin-agave/fuzz/Cargo.lock | cut -d' ' -f1)" = {{ staged_450_fuzz_lock | quote }}
+        test "$(sha256sum Cargo.lock | cut -d' ' -f1)" = {{ staged_450_richat_lock | quote }}
+        {% endif %}
       args:
         executable: /bin/bash
       changed_when: false
@@ -337,6 +390,23 @@
           - (richat_build_cpus | default('')) is match('^([0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*)?$')
         fail_msg: 'Build jobs must be positive and CPU affinity must be an optional Linux CPU list.'
 
+    - name: Allocate a fresh Cargo output directory for this paired build
+      become_user: solv
+      tempfile:
+        state: directory
+        path: "{{ richat_src_dir | dirname }}"
+        prefix: cargo-target-
+      register: paired_target
+      when: staged_richat_expected_agave == '4.5.0'
+
+    - name: Require the actual Cargo directory allocated for this build
+      assert:
+        that:
+          - richat_target_dir == (paired_target.path if staged_richat_expected_agave == '4.5.0' else richat_src_dir ~ '/target')
+          - staged_richat_expected_agave != '4.5.0' or (richat_target_dir | dirname) == (richat_src_dir | dirname)
+          - staged_richat_expected_agave != '4.5.0' or (richat_target_dir | basename) is match('^cargo-target-[A-Za-z0-9_-]+\Z')
+        fail_msg: Refusing to build or collect Richat from a different Cargo directory.
+
     - name: Build richat-plugin-agave + richat daemon (cargo build --release, native)
       become_user: solv
       shell: |
@@ -345,12 +415,19 @@
           source "$HOME/.cargo/env"
         fi
         cd {{ richat_src_dir | quote }}
+        test "$(pwd -P)" = {{ richat_src_dir | quote }}
+        export CARGO_TARGET_DIR={{ richat_target_dir | quote }}
+        test "$(readlink -m -- "$CARGO_TARGET_DIR/release")" = "$CARGO_TARGET_DIR/release"
+        {% if staged_richat_expected_agave == '4.5.0' %}
+        export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
+        {% endif %}
         build_prefix=(nice -n 10)
         {% if richat_build_cpus | default('') | length > 0 %}
         build_prefix=(taskset -c {{ richat_build_cpus | quote }} "${build_prefix[@]}")
         {% endif %}
-        "${build_prefix[@]}" cargo build --locked --release -p richat-plugin-agave --features rustls-install-default-provider
-        "${build_prefix[@]}" cargo build --locked --release -p richat
+        "${build_prefix[@]}" cargo build --locked --release --target-dir "$CARGO_TARGET_DIR" -p richat-plugin-agave --features rustls-install-default-provider
+        "${build_prefix[@]}" cargo build --locked --release --target-dir "$CARGO_TARGET_DIR" -p richat
+        test "$(readlink -e -- "$CARGO_TARGET_DIR/release")" = "$CARGO_TARGET_DIR/release"
       args:
         executable: /bin/bash
       environment:
@@ -361,7 +438,9 @@
 
     - name: Verify built artifacts exist
       stat:
-        path: "{{ richat_src_dir }}/target/release/{{ item }}"
+        path: "{{ richat_target_dir }}/release/{{ item }}"
+        checksum_algorithm: sha256
+        follow: false
       loop:
         - "{{ richat_lib_name }}"
         - "{{ richat_daemon_name }}"
@@ -370,12 +449,15 @@
     - name: Fail if an artifact was not built
       assert:
         that:
-          - artifact_stat.results | map(attribute='stat.exists') | min
-        fail_msg: "Build failed: plugin or daemon missing under {{ richat_src_dir }}/target/release/"
+          - item.stat.exists and item.stat.isreg and item.stat.size > 0
+        fail_msg: "Build failed: missing or invalid artifact under {{ richat_target_dir }}/release/"
+      loop: "{{ artifact_stat.results }}"
+      loop_control:
+        label: "{{ item.item }}"
 
     - name: Copy built plugin to versioned release directory
       copy:
-        src: "{{ richat_src_dir }}/target/release/{{ richat_lib_name }}"
+        src: "{{ richat_target_dir }}/release/{{ richat_lib_name }}"
         dest: "{{ richat_release_dir }}/{{ richat_lib_name }}"
         remote_src: yes
         owner: solv
@@ -384,7 +466,7 @@
 
     - name: Copy built daemon to versioned release directory
       copy:
-        src: "{{ richat_src_dir }}/target/release/{{ richat_daemon_name }}"
+        src: "{{ richat_target_dir }}/release/{{ richat_daemon_name }}"
         dest: "{{ richat_release_dir }}/{{ richat_daemon_name }}"
         remote_src: yes
         owner: solv
@@ -397,39 +479,74 @@
         set -euo pipefail
         source "$HOME/.cargo/env"
         cd {{ richat_src_dir | quote }}
+        test "$(pwd -P)" = {{ richat_src_dir | quote }}
+        release={{ richat_release_dir | quote }}
+        for path in "$release"/{librichat_plugin_agave.so,richat}; do
+          test "$(readlink -e -- "$path")" = "$path"
+        done
         test "$(sha256sum Cargo.lock | cut -d' ' -f1)" = {{ src_facts.lock_sha256 | quote }}
+        {% if staged_richat_expected_agave == '4.5.0' %}
+        test "$(git rev-parse HEAD)" = {{ src_facts.commit | quote }}
+        status=$(git status --porcelain --untracked-files=all)
+        test -z "$status"
+        test "$(sha256sum plugin-agave/fuzz/Cargo.lock | cut -d' ' -f1)" = {{ staged_450_fuzz_lock | quote }}
+        test "$(sha256sum Cargo.lock | cut -d' ' -f1)" = {{ staged_450_richat_lock | quote }}
+        {% endif %}
         lock() { awk -v n="$1" '$0=="name = \""n"\""{getline; gsub(/version = |"/,""); print; exit}' Cargo.lock; }
+        # Bind the release to the files inspected in the Cargo output directory.
+        plugin_sha={{ artifact_stat.results[0].stat.checksum | quote }}
+        daemon_sha={{ artifact_stat.results[1].stat.checksum | quote }}
         {
           echo "built_at:                 $(date -Iseconds)"
-          echo "label:                    {{ richat_version_resolved }}"
-          echo "agave_version:            v{{ staged_richat_expected_agave or src_facts.geyser_interface }}"
-          echo "source:                   {{ richat_local_src }} ({{ src_facts.branch }})"
-          echo "git_commit:               {{ src_facts.commit }}"
-          echo "git_describe:             {{ src_facts.describe }}"
-          echo "dirty:                    {{ src_facts.dirty }}"
-          echo "lock_sha256:              {{ src_facts.lock_sha256 }}"
+          printf 'label:                    %s\n' {{ richat_version_resolved | quote }}
+          printf 'agave_version:            v%s\n' {{ (staged_richat_expected_agave or src_facts.geyser_interface) | quote }}
+          printf 'source:                   %s (%s)\n' {{ richat_local_src | quote }} {{ src_facts.branch | quote }}
+          printf 'git_commit:               %s\n' {{ src_facts.commit | quote }}
+          printf 'git_describe:             %s\n' {{ src_facts.describe | quote }}
+          printf 'dirty:                    %s\n' {{ src_facts.dirty | quote }}
+          printf 'lock_sha256:              %s\n' {{ src_facts.lock_sha256 | quote }}
           echo "rustc:                    $(rustc --version)"
-          echo "RUSTFLAGS:                {{ richat_rustflags }}"
-          echo "build_jobs:               {{ richat_build_jobs | default(2) }}"
-          echo "build_cpus:               {{ richat_build_cpus | default('unrestricted', true) }}"
+          printf 'RUSTFLAGS:                %s\n' {{ richat_rustflags | quote }}
+          printf 'build_jobs:               %s\n' {{ richat_build_jobs | default(2) | quote }}
+          printf 'build_cpus:               %s\n' {{ richat_build_cpus | default('unrestricted', true) | quote }}
           echo "build_nice:               10"
-          echo "build_target_dir:         {{ richat_src_dir }}/target"
+          printf 'build_target_dir:         %s\n' {{ richat_target_dir | quote }}
+          printf 'plugin_artifact:          %s\n' {{ artifact_stat.results[0].stat.path | quote }}
+          printf 'daemon_artifact:          %s\n' {{ artifact_stat.results[1].stat.path | quote }}
           echo "native_cpu:               $(rustc --print target-cpus | sed -n 's/.*(currently \(.*\))\./\1/p')"
           echo "agave-geyser-plugin-intf: $(lock agave-geyser-plugin-interface)"
           echo "yellowstone-grpc-proto:   $(lock yellowstone-grpc-proto)"
-          echo "quinn:                    {{ src_facts.quinn_versions }}"
-          echo "quinn-proto:              {{ src_facts.quinn_proto_versions }}"
+          printf 'quinn:                    %s\n' {{ src_facts.quinn_versions | quote }}
+        {% if staged_richat_expected_agave == '4.5.0' %}
+          printf 'fuzz_lock_sha256:         %s\n' {{ staged_450_fuzz_lock | quote }}
+          echo "quinn-udp:                $(lock quinn-udp)"
+          echo "solana-message:           $(lock solana-message)"
+          echo "solana-transaction:       $(lock solana-transaction)"
+          echo "diagnostics:              removed"
+        {% endif %}
+          printf 'quinn-proto:              %s\n' {{ src_facts.quinn_proto_versions | quote }}
           echo "audit-vulnerabilities:    0"
-          echo "plugin_sha256:            $(sha256sum {{ richat_release_dir | quote }}/{{ richat_lib_name }} | cut -d' ' -f1)"
-          echo "daemon_sha256:            $(sha256sum {{ richat_release_dir | quote }}/{{ richat_daemon_name }} | cut -d' ' -f1)"
+          echo "plugin_sha256:            $plugin_sha"
+          echo "daemon_sha256:            $daemon_sha"
         } > {{ richat_release_dir | quote }}/BUILD_INFO.tmp
         mv {{ richat_release_dir | quote }}/BUILD_INFO.tmp {{ richat_release_dir | quote }}/BUILD_INFO
         cd {{ richat_release_dir | quote }}
-        sha256sum {{ richat_lib_name }} {{ richat_daemon_name }} BUILD_INFO > SHA256SUMS.tmp
+        {
+          printf '%s  %s\n' "$plugin_sha" {{ richat_lib_name | quote }} "$daemon_sha" {{ richat_daemon_name | quote }}
+          sha256sum BUILD_INFO
+        } > SHA256SUMS.tmp
+        {% if staged_richat_expected_agave == '4.5.0' %}
+        # Capture the digest here, before publishing the verified manifest.
+        receipt=$(sha256sum < SHA256SUMS.tmp | cut -d' ' -f1)
+        {% endif %}
         mv SHA256SUMS.tmp SHA256SUMS
-        sha256sum --check SHA256SUMS
-        rm .build-incomplete
+        sha256sum --check --strict SHA256SUMS
         cat BUILD_INFO
+        {% if staged_richat_expected_agave == '4.5.0' %}
+        printf '%s\n' "$receipt"
+        {% else %}
+        rm .build-incomplete
+        {% endif %}
       args:
         executable: /bin/bash
       environment:
@@ -437,14 +554,59 @@
       register: build_info
       changed_when: true
 
+    - name: Seal the 4.5 manifest digest on the controller
+      when: staged_richat_expected_agave == '4.5.0' and not ansible_check_mode
+      delegate_to: localhost
+      become: false
+      block:
+        - name: Validate receipt path and digest
+          assert:
+            that:
+              - inventory_hostname is match('^[A-Za-z0-9][A-Za-z0-9._-]*\Z')
+              - richat_version_resolved is match('^richat-v11[.]0[.]0-agave4[.]5[.]0-clean-[a-f0-9]{12}\Z')
+              - build_info.stdout_lines[-1] is match('^[0-9a-f]{64}\Z')
+
+        - name: Keep controller receipt directories private
+          file:
+            path: "{{ lookup('env', 'HOME') }}/.slv/build-receipts{{ item }}"
+            state: directory
+            follow: false
+            mode: '0700'
+          loop:
+            - ''
+            - "/{{ inventory_hostname }}"
+
+        - name: Save only the manifest SHA256 and a newline
+          copy:
+            content: "{{ build_info.stdout_lines[-1] }}\n"
+            dest: "{{ lookup('env', 'HOME') }}/.slv/build-receipts/{{ inventory_hostname }}/{{ richat_version_resolved }}.sha256"
+            mode: '0600'
+            follow: false
+
+    - name: Complete the paired build only after the controller has its receipt
+      when: staged_richat_expected_agave == '4.5.0' and not ansible_check_mode
+      shell: |
+        set -euo pipefail
+        cd {{ richat_release_dir | quote }}
+        test "$(sha256sum < SHA256SUMS | cut -d' ' -f1)" = {{ build_info.stdout_lines[-1] | quote }}
+        rm .build-incomplete
+      args:
+        executable: /bin/bash
+
     - name: Read current live plugin target (if any)
       become: no
-      shell: "readlink -f {{ live_so_link }} 2>/dev/null || echo '(no live link)'"
+      shell: "readlink -f {{ live_so_link | quote }} 2>/dev/null || echo '(no live link)'"
       register: live_target
       changed_when: false
       failed_when: false
 
+    - name: Report paired staging only
+      debug:
+        msg: "4.5.0 staged. Use cutover-richat-pair.py for paired acceptance and rollback. No standalone switch."
+      when: staged_richat_expected_agave == '4.5.0'
+
     - name: Print build summary and manual switch instructions
+      when: not (staged_richat_expected_agave == '4.5.0')
       debug:
         msg: |
           ──────────────────────────────────────────────────────────────

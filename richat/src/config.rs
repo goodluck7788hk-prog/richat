@@ -25,8 +25,13 @@ use {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    #[serde(default)]
-    pub source_evidence: bool,
+    /// Accepts configurations from the diagnostics build. This build has no source recorder.
+    #[serde(
+        default,
+        rename = "source_evidence",
+        deserialize_with = "richat_shared::config::discard_legacy_bool"
+    )]
+    pub legacy_source_option: (),
     #[serde(default)]
     pub logs: ConfigTracing,
     #[serde(default)]

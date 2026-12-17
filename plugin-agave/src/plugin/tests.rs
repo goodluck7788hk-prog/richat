@@ -100,6 +100,30 @@ fn every_bank_callback_preserves_bank_id_for_both_encoders() {
         };
         assert_eq!((update.slot, update.bank_id), (slot, Some(16_385)));
 
+        // The 4.5 validator sends V3. A V4 callback should be wire-equivalent
+        // for every field represented by Yellowstone 14, including signature.
+        for txn_index in [None, Some(0), Some(23)] {
+            let v4 = ReplicaAccountInfoV4 {
+                pubkey: account.pubkey,
+                lamports: account.lamports,
+                owner: account.owner,
+                executable: account.executable,
+                rent_epoch: account.rent_epoch,
+                data: account.data,
+                write_version: account.write_version,
+                txn: account.txn,
+                txn_index,
+            };
+            assert!(std::ptr::eq(account_v3_view(&v4).data, account.data));
+            plugin
+                .update_account_for_bank(ReplicaAccountInfoVersions::V0_0_4(&v4), slot, 16_385)
+                .unwrap();
+            assert_eq!(
+                next_update(&mut stream),
+                UpdateOneof::Account(update.clone())
+            );
+        }
+
         let transaction = generate_transactions().into_iter().next().unwrap();
         let (slot, transaction) = transaction.to_replica();
         plugin

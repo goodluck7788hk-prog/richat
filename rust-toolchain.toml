@@ -1,5 +1,5 @@
 [toolchain]
-channel = "1.98.1" # agave v4.4.1 (must match the validator rustc: geyser .so is dlopen-ed, no stable ABI)
+channel = "1.99.1" # agave v4.5.0 (must match the validator rustc: geyser .so is dlopen-ed, no stable ABI)
 components = ["clippy", "rustfmt"]
 targets = []
 profile = "minimal"

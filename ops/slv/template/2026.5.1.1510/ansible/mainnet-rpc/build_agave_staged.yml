@@ -47,8 +47,8 @@
     - name: Ensure agave version is resolved
       assert:
         that:
-          - agave_version_resolved is match('^v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$')
-          - not agave_version_resolved is match('^v4[.][34][.]') or agave_version_resolved[1:] in staged_agave_toolchains
+          - agave_version_resolved is match('^v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?\Z')
+          - not agave_version_resolved is match('^v4[.][345][.]') or agave_version_resolved[1:] in staged_agave_toolchains
         fail_msg: "agave_version must be provided (via -e agave_version= or mainnet_rpcs.version_agave in ~/.slv/versions.yml)"
 
     - name: Compute staging paths for this version
@@ -62,12 +62,37 @@
         bin_dir:      "{{ staging_root }}/{{ agave_version_resolved }}/src/bin"
         active_bin:   '/home/solv/.local/share/solana/install/active_release/bin'
 
+    # Extra vars can shadow both facts and registered results.
+    - name: Bind Agave checkout, installer and manifest to the requested version
+      assert:
+        that:
+          - agave_version_resolved == 'v' ~ (agave_version | default(mainnet_rpcs.version_agave | default('', true), true))
+          - staging_root == '/home/solv/agave-staging'
+          - version_root == staging_root ~ '/' ~ agave_version_resolved
+          - src_dir == version_root ~ '/src'
+          - bin_dir == src_dir ~ '/bin'
+          - active_bin == '/home/solv/.local/share/solana/install/active_release/bin'
+          - build_result is not defined and built_ver is not defined and build_info is not defined
+        fail_msg: Conflicting Agave staging paths or build results.
+
+    - name: Reject redirected Agave staging paths before touching the checkout
+      shell: |
+        set -euo pipefail
+        root={{ version_root | quote }}
+        for path in "$root"/src/{bin,target} "$root"/{.build-incomplete,BUILD_INFO{,.tmp},SHA256SUMS{,.tmp}}; do
+          test "$(readlink -m -- "$path")" = "$path" || { echo "Redirected staging path: $path" >&2; exit 1; }
+        done
+      args:
+        executable: /bin/bash
+      changed_when: false
+
     - name: Refuse to overwrite active or running Agave staging paths
       shell: |
         set -euo pipefail
         target=$(readlink -m {{ version_root | quote }})
         process_id=$(systemctl show -p MainPID --value solv.service)
-        for candidate in {{ active_bin | quote }}/agave-validator "/proc/${process_id:-0}/exe"; do
+        bin={{ active_bin | quote }}
+        for candidate in "$bin"/agave-* "$bin"/solana "$bin"/solana-* "/proc/${process_id:-0}/exe"; do
           resolved=$(readlink -f "$candidate" 2>/dev/null || true)
           case "$resolved" in
             "$target"|"$target"/*) echo "Refusing to rebuild active or running tree: $resolved" >&2; exit 1 ;;
@@ -160,6 +185,7 @@
         force: yes
 
     - name: Validate staged Agave toolchain
+      become: no
       shell: |
         set -euo pipefail
         toolchain=$(awk -F'"' '/^channel *=/{print $2; exit}' {{ src_dir | quote }}/rust-toolchain.toml)
@@ -167,9 +193,12 @@
         {% if agave_version_resolved[1:] in staged_agave_commits %}
         test "$(git -C {{ src_dir | quote }} rev-parse HEAD)" = {{ staged_agave_commits[agave_version_resolved[1:]] | quote }}
         {% endif %}
+        {% if agave_version_resolved[1:] in staged_agave_lock_checksums %}
+        test "$(sha256sum {{ (src_dir ~ '/Cargo.lock') | quote }} | cut -d' ' -f1)" = {{ staged_agave_lock_checksums[agave_version_resolved[1:]] | quote }}
+        {% endif %}
       args:
         executable: /bin/bash
-      when: agave_version_resolved is match('^v4[.][34][.]')
+      when: agave_version_resolved is match('^v4[.][345][.]')
       changed_when: false
 
     # Use the same install path as mainnet-rpc/install_agave.yml so the
@@ -185,8 +214,41 @@
         set -e
         source "$HOME/.cargo/env"
         cd {{ src_dir | quote }}
+        test "$(pwd -P)" = {{ version_root | quote }}/src
+        {% if agave_version_resolved == 'v4.5.0' %}
+        set -uo pipefail
+        test "$(rustc --version | cut -d' ' -f2)" = {{ staged_agave_toolchains['4.5.0'] | quote }}
+        test "$(git rev-parse HEAD)" = {{ staged_agave_commits['4.5.0'] | quote }}
+        git diff --quiet HEAD --
+        # The installer copies target/release into bin/. Keep the previous outputs
+        # outside both paths so even a redirected or partial build cannot reuse them.
+        if [ -e bin ] || [ -L bin ] || [ -e target ] || [ -L target ]; then
+          previous=$(mktemp -d ../previous-output-XXXXXXXX)
+          for output in bin target; do
+            if [ -e "$output" ] || [ -L "$output" ]; then mv -- "$output" "$previous/"; fi
+          done
+        fi
+        export CARGO_TARGET_DIR="$PWD/target"
+        export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
+        {% endif %}
         ./scripts/cargo-install-all.sh .
         git diff --exit-code -- Cargo.lock
+        {% if agave_version_resolved == 'v4.5.0' %}
+        for binary in agave-validator solana; do
+          test -f "bin/$binary" && test -x "bin/$binary" || exit 1
+          test "$(readlink -e "bin/$binary")" = "$PWD/bin/$binary"
+          test "$(readlink -e "$CARGO_TARGET_DIR/release/$binary")" = "$CARGO_TARGET_DIR/release/$binary"
+          cmp "$CARGO_TARGET_DIR/release/$binary" "bin/$binary"
+        done
+        {% endif %}
+        # Pin installer outputs before the separate version and metadata checks.
+        cd {{ version_root | quote }}
+        find -L src/bin -type f -exec sha256sum '{}' + > SHA256SUMS.tmp
+        for library in src/target/release/deps/lib*.so; do
+          [ -f "$library" ] || continue
+          sha256sum "$library" >> SHA256SUMS.tmp
+        done
+        sha256sum < SHA256SUMS.tmp | cut -d' ' -f1
       args:
         executable: /bin/bash
       environment:
@@ -211,7 +273,7 @@
 
     - name: Read version reported by built binary
       become: no
-      shell: "{{ bin_dir }}/agave-validator --version"
+      shell: "timeout 15 {{ bin_dir | quote }}/agave-validator --version"
       register: built_ver
       changed_when: false
 
@@ -231,34 +293,48 @@
         set -euo pipefail
         source "$HOME/.cargo/env"
         cd {{ src_dir | quote }}
+        test "$(pwd -P)" = {{ version_root | quote }}/src
         source_commit=$(git rev-parse HEAD)
         toolchain=$(rustc --version)
         lock_sha256=$(sha256sum Cargo.lock | cut -d' ' -f1)
+        {% if agave_version_resolved == 'v4.5.0' %}
+        test "$lock_sha256" = {{ staged_agave_lock_checksums['4.5.0'] | quote }}
+        test "$source_commit" = {{ staged_agave_commits['4.5.0'] | quote }}
+        git diff --quiet HEAD --
+        {% endif %}
         {
           echo "built_at:      $(date -Iseconds)"
-          echo "agave_version: {{ agave_version_resolved }}"
+          printf 'agave_version: %s\n' {{ agave_version_resolved | quote }}
+        {% if agave_version_resolved == 'v4.5.0' %}
+          printf 'build_target_dir: %s/target\n' "$PWD"
+          printf 'validator_artifact: %s/bin/agave-validator\n' "$PWD"
+        {% endif %}
         {% if agave_version_resolved[1:] in staged_agave_geyser_interfaces %}
-          echo "geyser_interface: {{ staged_agave_geyser_interfaces[agave_version_resolved[1:]] }}"
+          printf 'geyser_interface: %s\n' {{ staged_agave_geyser_interfaces[agave_version_resolved[1:]] | quote }}
         {% endif %}
           echo "git_commit:    $source_commit"
           echo "rustc:         $toolchain"
           echo "lock_sha256:   $lock_sha256"
-          echo "RUSTFLAGS:     {{ agave_rustflags }}"
+          printf 'RUSTFLAGS:     %s\n' {{ agave_rustflags | quote }}
           echo "native_cpu:    $(rustc --print target-cpus | sed -n 's/.*(currently \(.*\))\./\1/p')"
           echo "host_cpu:      $(lscpu | sed -n 's/^Model name: *//p' | head -1)"
         } > {{ version_root | quote }}/BUILD_INFO.tmp
         mv {{ version_root | quote }}/BUILD_INFO.tmp {{ version_root | quote }}/BUILD_INFO
         cd {{ version_root | quote }}
-        find -L src/bin -type f -exec sha256sum '{}' + > SHA256SUMS.tmp
-        for library in src/target/release/deps/lib*.so; do
-          [ -f "$library" ] || continue
-          sha256sum "$library" >> SHA256SUMS.tmp
-        done
+        test "$(sha256sum < SHA256SUMS.tmp | cut -d' ' -f1)" = {{ build_result.stdout_lines[-1] | quote }}
         sha256sum BUILD_INFO >> SHA256SUMS.tmp
+        {% if agave_version_resolved == 'v4.5.0' %}
+        # Capture the digest here, before publishing the verified manifest.
+        receipt=$(sha256sum < SHA256SUMS.tmp | cut -d' ' -f1)
+        {% endif %}
         mv SHA256SUMS.tmp SHA256SUMS
-        sha256sum --check SHA256SUMS
-        rm .build-incomplete
+        sha256sum --check --strict SHA256SUMS
         cat BUILD_INFO
+        {% if agave_version_resolved == 'v4.5.0' %}
+        printf '%s\n' "$receipt"
+        {% else %}
+        rm .build-incomplete
+        {% endif %}
       args:
         executable: /bin/bash
       environment:
@@ -266,14 +342,58 @@
       register: build_info
       changed_when: true
 
+    - name: Seal the 4.5 manifest digest on the controller
+      when: agave_version_resolved == 'v4.5.0' and not ansible_check_mode
+      delegate_to: localhost
+      become: false
+      block:
+        - name: Validate receipt path and digest
+          assert:
+            that:
+              - inventory_hostname is match('^[A-Za-z0-9][A-Za-z0-9._-]*\Z')
+              - build_info.stdout_lines[-1] is match('^[0-9a-f]{64}\Z')
+
+        - name: Keep controller receipt directories private
+          file:
+            path: "{{ lookup('env', 'HOME') }}/.slv/build-receipts{{ item }}"
+            state: directory
+            follow: false
+            mode: '0700'
+          loop:
+            - ''
+            - "/{{ inventory_hostname }}"
+
+        - name: Save only the manifest SHA256 and a newline
+          copy:
+            content: "{{ build_info.stdout_lines[-1] }}\n"
+            dest: "{{ lookup('env', 'HOME') }}/.slv/build-receipts/{{ inventory_hostname }}/agave-v4.5.0.sha256"
+            mode: '0600'
+            follow: false
+
+    - name: Complete the paired build only after the controller has its receipt
+      when: agave_version_resolved == 'v4.5.0' and not ansible_check_mode
+      shell: |
+        set -euo pipefail
+        cd {{ version_root | quote }}
+        test "$(sha256sum < SHA256SUMS | cut -d' ' -f1)" = {{ build_info.stdout_lines[-1] | quote }}
+        rm .build-incomplete
+      args:
+        executable: /bin/bash
+
     - name: Read version reported by current active binary (if any)
       become: no
-      shell: "{{ active_bin }}/agave-validator --version 2>/dev/null || echo '(active binary not present)'"
+      shell: "timeout 15 {{ active_bin | quote }}/agave-validator --version 2>/dev/null || echo '(active binary not present)'"
       register: active_ver
       changed_when: false
       failed_when: false
 
+    - name: Report paired staging only
+      debug:
+        msg: "4.5.0 staged. Use cutover-richat-pair.py for paired acceptance and rollback. No standalone switch."
+      when: agave_version_resolved == 'v4.5.0'
+
     - name: Print build summary and manual switch instructions
+      when: not (agave_version_resolved == 'v4.5.0')
       debug:
         msg: |
           ──────────────────────────────────────────────────────────────

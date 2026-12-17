@@ -280,16 +280,20 @@ pub fn create_reward(reward: proto::Reward) -> CreateResult<Reward> {
         pubkey: reward.pubkey,
         lamports: reward.lamports,
         post_balance: reward.post_balance,
-        reward_type: match proto::RewardType::try_from(reward.reward_type)
-            .map_err(|_| "failed to parse reward_type")?
-        {
-            proto::RewardType::Unspecified => None,
-            proto::RewardType::Fee => Some(RewardType::Fee),
-            proto::RewardType::Rent => Some(RewardType::Rent),
-            proto::RewardType::Staking => Some(RewardType::Staking),
-            proto::RewardType::Voting => Some(RewardType::Voting),
-            proto::RewardType::DeactivatedStake => Some(RewardType::DeactivatedStake),
-            proto::RewardType::VatDebit => Some(RewardType::VATDebit),
+        reward_type: if reward.reward_type == crate::convert_to::BLOCK_REVENUE_SHARING {
+            Some(RewardType::BlockRevenueSharing)
+        } else {
+            match proto::RewardType::try_from(reward.reward_type)
+                .map_err(|_| "failed to parse reward_type")?
+            {
+                proto::RewardType::Unspecified => None,
+                proto::RewardType::Fee => Some(RewardType::Fee),
+                proto::RewardType::Rent => Some(RewardType::Rent),
+                proto::RewardType::Staking => Some(RewardType::Staking),
+                proto::RewardType::Voting => Some(RewardType::Voting),
+                proto::RewardType::DeactivatedStake => Some(RewardType::DeactivatedStake),
+                proto::RewardType::VatDebit => Some(RewardType::VATDebit),
+            }
         },
         commission: if reward.commission.is_empty() {
             None

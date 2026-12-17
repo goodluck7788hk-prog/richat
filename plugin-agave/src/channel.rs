@@ -1,6 +1,5 @@
 // Based on https://github.com/tokio-rs/tokio/blob/master/tokio/src/sync/broadcast.rs
 use {
-    self::evidence::{ErrorEvidence, ErrorRateLimit, LagReason},
     crate::{
         config::ConfigChannel,
         metrics,
@@ -23,13 +22,12 @@ use {
         collections::BTreeMap,
         fmt,
         future::Future,
+        ops::Bound,
         pin::Pin,
         sync::{Arc, Mutex, MutexGuard},
         task::{Context, Poll, Waker},
     },
 };
-
-mod evidence;
 
 #[derive(Debug, Clone)]
 pub struct Sender {
@@ -55,7 +53,7 @@ impl Sender {
                 head: max_messages as u64 + 1,
                 tail: max_messages as u64,
                 slots: BTreeMap::new(),
-                max_observed_slot: 0,
+                replay_evicted_through: None,
                 bytes_total: 0,
                 bytes_max: config.max_bytes,
                 wakers: SmallVec::new(),
@@ -149,21 +147,11 @@ impl Sender {
         // update slots info
         let slot = message.get_slot();
         let head = state.tail;
-        let State {
-            slots,
-            max_observed_slot,
-            ..
-        } = &mut **state;
-        let entry = slots.entry(slot).or_insert_with(|| {
-            // Retained slots can regress after eviction and out-of-order callbacks.
-            // Update only on the existing new-slot path, not for every message.
-            *max_observed_slot = (*max_observed_slot).max(slot);
-            SlotInfo {
-                head,
-                parent_slot: None,
-                confirmed: false,
-                finalized: false,
-            }
+        let entry = state.slots.entry(slot).or_insert_with(|| SlotInfo {
+            head,
+            parent_slot: None,
+            confirmed: false,
+            finalized: false,
         });
         if let ProtobufMessage::Slot { parent, status, .. } = &message {
             if let Some(parent) = parent {
@@ -214,6 +202,7 @@ impl Sender {
                 match state.slots.first_key_value() {
                     Some((slot, _)) if *slot <= remove_upto => {
                         let slot = *slot;
+                        state.replay_evicted_through = state.replay_evicted_through.max(Some(slot));
                         state.slots.remove(&slot);
                     }
                     _ => break,
@@ -267,27 +256,37 @@ impl Subscribe for Sender {
 
         let state = shared.state_lock();
         let next = match replay_from_slot {
-            Some(slot) => match state.slots.get(&slot) {
-                Some(entry) => entry.head,
-                None => {
-                    let error = match state.slots.first_key_value() {
-                        // A restarted producer may still be replaying below the consumer's
-                        // checkpoint. Do not declare that history permanently unavailable.
-                        Some(_) if slot > state.max_observed_slot => SubscribeError::SlotNotReady {
+            Some(slot) => {
+                let floor = state.replay_evicted_through;
+                let entry = floor
+                    .is_none_or(|floor| slot > floor)
+                    .then(|| state.slots.get(&slot))
+                    .flatten();
+                entry.map(|entry| entry.head).ok_or_else(|| {
+                    // Every removed index entry contributes to the eviction floor.
+                    // Together with the remaining keys it gives the all-time high,
+                    // even when late callbacks repopulate only lower slots.
+                    let last_observed = floor.max(state.slots.last_key_value().map(|(&s, _)| s));
+                    if let Some(last_observed) = last_observed
+                        && slot > last_observed
+                    {
+                        return SubscribeError::SlotNotReady {
                             slot,
-                            last_observed: state.max_observed_slot,
-                        },
+                            last_observed,
+                        };
+                    }
+                    let lower = floor.map_or(Bound::Unbounded, Bound::Excluded);
+                    match state.slots.range((lower, Bound::Unbounded)).next() {
                         Some((&first_available, _)) => {
                             SubscribeError::SlotNotAvailable { first_available }
                         }
+                        None if floor.is_some_and(|floor| slot <= floor) => {
+                            SubscribeError::SlotEvicted { slot }
+                        }
                         None => SubscribeError::NotInitialized,
-                    };
-                    let evidence = ErrorEvidence::replay(&shared, &state, slot);
-                    drop(state);
-                    evidence.emit(None);
-                    return Err(error);
-                }
-            },
+                    }
+                })?
+            }
             None => state.tail.wrapping_add(1),
         };
         drop(state);
@@ -298,7 +297,6 @@ impl Subscribe for Sender {
             shared,
             next,
             finished: false,
-            evidence_limit: ErrorRateLimit::reader(),
             enable_notifications_accounts: !filter.disable_accounts,
             enable_notifications_transactions: !filter.disable_transactions,
             enable_notifications_entries: !filter.disable_entries,
@@ -312,7 +310,6 @@ pub struct Receiver {
     shared: Arc<Shared>,
     next: u64,
     finished: bool,
-    evidence_limit: ErrorRateLimit,
     enable_notifications_accounts: bool,
     enable_notifications_transactions: bool,
     enable_notifications_entries: bool,
@@ -345,46 +342,17 @@ impl Receiver {
                     return Err(RecvError::Closed);
                 }
                 if item.pos != self.next {
-                    if item.pos < self.next {
+                    return if item.pos < self.next {
                         state.wakers.push(waker.clone());
-                        return Ok(None);
-                    }
-                    let observed = (item.pos, item.slot);
-                    drop(item);
-                    let evidence = ErrorEvidence::lagged(
-                        &self.shared,
-                        &state,
-                        LagReason::PositionOverwrite,
-                        self.next,
-                        self.next,
-                        observed,
-                    );
-                    drop(state);
-                    evidence.emit(Some(&mut self.evidence_limit));
-                    return Err(RecvError::Lagged);
+                        Ok(None)
+                    } else {
+                        Err(RecvError::Lagged)
+                    };
                 }
             }
 
             self.next = self.next.wrapping_add(1);
-            let (plugin_notification, item) = match item.data.clone() {
-                Some(data) => data,
-                None => {
-                    let observed = (item.pos, item.slot);
-                    drop(item);
-                    let state = self.shared.state_lock();
-                    let evidence = ErrorEvidence::lagged(
-                        &self.shared,
-                        &state,
-                        LagReason::ByteEviction,
-                        self.next.wrapping_sub(1),
-                        self.next,
-                        observed,
-                    );
-                    drop(state);
-                    evidence.emit(Some(&mut self.evidence_limit));
-                    return Err(RecvError::Lagged);
-                }
-            };
+            let (plugin_notification, item) = item.data.clone().ok_or(RecvError::Lagged)?;
             match plugin_notification {
                 PluginNotification::Account if !self.enable_notifications_accounts => continue,
                 PluginNotification::Transaction if !self.enable_notifications_transactions => {
@@ -480,7 +448,9 @@ struct State {
     head: u64,
     tail: u64,
     slots: BTreeMap<Slot, SlotInfo>,
-    max_observed_slot: Slot,
+    // Late records can rebuild slot metadata for live notifications, but
+    // they cannot reconstruct history removed from the ring.
+    replay_evicted_through: Option<Slot>,
     bytes_total: usize,
     bytes_max: usize,
     wakers: SmallVec<[Waker; 16]>,
