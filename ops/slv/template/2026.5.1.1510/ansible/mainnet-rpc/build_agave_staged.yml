@@ -220,21 +220,36 @@
         test "$(rustc --version | cut -d' ' -f2)" = {{ staged_agave_toolchains['4.5.0'] | quote }}
         test "$(git rev-parse HEAD)" = {{ staged_agave_commits['4.5.0'] | quote }}
         git diff --quiet HEAD --
-        # The installer copies target/release into bin/. Keep the previous outputs
-        # outside both paths so even a redirected or partial build cannot reuse them.
-        if [ -e bin ] || [ -L bin ] || [ -e target ] || [ -L target ]; then
-          previous=$(mktemp -d ../previous-output-XXXXXXXX)
-          for output in bin target; do
-            if [ -e "$output" ] || [ -L "$output" ]; then mv -- "$output" "$previous/"; fi
-          done
-        fi
+        # The installer reads dev-bins/target/release even when Cargo uses the
+        # shared target directory. Isolate old outputs from both workspaces.
+        test "$(readlink -e dev-bins)" = "$PWD/dev-bins"
+        previous=
+        for output in bin target dev-bins/target; do
+          if [ -e "$output" ] || [ -L "$output" ]; then
+            if [ -z "$previous" ]; then previous=$(mktemp -d ../previous-output-XXXXXXXX); fi
+            saved=$output
+            if [ "$output" = dev-bins/target ]; then saved=dev-target; fi
+            mv -- "$output" "$previous/$saved"
+          fi
+        done
         export CARGO_TARGET_DIR="$PWD/target"
         export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
+        mkdir -p target/release dev-bins/target
+        cleanup_dev_output() {
+          if [ "$(readlink dev-bins/target/release || true)" = ../../target/release ]; then
+            unlink dev-bins/target/release
+          fi
+        }
+        trap cleanup_dev_output EXIT
+        ln -s ../../target/release dev-bins/target/release
         {% endif %}
         ./scripts/cargo-install-all.sh .
         git diff --exit-code -- Cargo.lock
         {% if agave_version_resolved == 'v4.5.0' %}
-        for binary in agave-validator solana; do
+        cleanup_dev_output
+        trap - EXIT
+        test ! -L dev-bins/target/release
+        for binary in agave-validator solana agave-ledger-tool; do
           test -f "bin/$binary" && test -x "bin/$binary" || exit 1
           test "$(readlink -e "bin/$binary")" = "$PWD/bin/$binary"
           test "$(readlink -e "$CARGO_TARGET_DIR/release/$binary")" = "$CARGO_TARGET_DIR/release/$binary"

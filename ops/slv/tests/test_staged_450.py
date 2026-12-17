@@ -347,6 +347,10 @@ class BuildTests(LocalStage):
             (output / name).write_text('stale')
         (self.src / 'bin/agave-validator').write_text('stale')
         (self.src / 'scripts').mkdir(exist_ok=True)
+        if role == 'agave' and paired:
+            prior = self.src / 'dev-bins/target/release'
+            prior.mkdir(parents=True, exist_ok=True)
+            (prior/'agave-ledger-tool').write_text('stale dev tool')
         installer = self.src / 'scripts/cargo-install-all.sh'
         installer.write_text("""#!/bin/bash
 set -eu
@@ -358,6 +362,13 @@ for name in agave-validator solana; do
     fi
     cp "target/release/$name" bin/
 done
+if [[ -d dev-bins ]]; then
+    if [[ ! -e $HOME/omit-agave-ledger-tool ]]; then
+        printf 'new dev tool' > "$CARGO_TARGET_DIR/release/agave-ledger-tool"
+        chmod 755 "$CARGO_TARGET_DIR/release/agave-ledger-tool"
+    fi
+    cp dev-bins/target/release/agave-ledger-tool bin/
+fi
 """)
         installer.chmod(0o755)
 
@@ -423,6 +434,22 @@ done
         for name in (PLUGIN, 'richat'):
             self.assertEqual((self.stage / name).read_text(), 'new ' + name)
         self.check_receipt(LABEL)
+
+    def test_dev_tool_uses_current_cargo_output_and_leaves_no_mapping(self):
+        r = self.build('agave')
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual((self.src/'bin/agave-ledger-tool').read_text(), 'new dev tool')
+        self.assertFalse(os.path.lexists(self.src/'dev-bins/target/release'))
+        self.check_receipt('agave-v4.5.0')
+
+    def test_missing_dev_tool_cannot_reuse_stale_ledger_tool(self):
+        (self.home/'omit-agave-ledger-tool').touch()
+        r = self.build('agave')
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertTrue(self.marker.exists())
+        self.assertFalse(self.receipts.exists())
+        self.assertFalse((self.src/'bin/agave-ledger-tool').exists())
+        self.assertFalse(os.path.lexists(self.src/'dev-bins/target/release'))
 
     def test_agave_installer_reads_current_target_and_seals_private_receipt(self):
         r = self.build('agave')
