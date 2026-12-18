@@ -1,7 +1,7 @@
 ---
 # Stage-only build of richat: BOTH the geyser plugin .so AND the fanout daemon
 # binary, from the LOCALLY MAINTAINED source tree (rsync, not git clone —
-# richat is our fork, maintained in ~/dev/claude-project/richat-shyft-4.3).
+# select the local checkout for the resolved Agave pairing).
 # Produces one versioned release:
 #   /home/solv/richat-geyser/releases/<version>/librichat_plugin_agave.so
 #   /home/solv/richat-geyser/releases/<version>/richat          (daemon)
@@ -37,7 +37,8 @@
     - ~/.slv/versions.yml
     - '{{ playbook_dir }}/staged_compatibility.yml'
   vars:
-    richat_local_src: "{{ lookup('env', 'HOME') }}/dev/claude-project/richat-shyft-4.3"
+    richat_local_src: >-
+      {{ lookup('env', 'HOME') }}/dev/claude-project/{{ 'richat-agave-4.5.0' if staged_richat_expected_agave == '4.5.0' else 'richat-shyft-4.3' }}
     richat_install_root: "/home/solv/richat-geyser"
     richat_lib_name: "librichat_plugin_agave.so"
     richat_daemon_name: "richat"

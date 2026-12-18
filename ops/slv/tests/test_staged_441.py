@@ -38,6 +38,27 @@ def assertions_pass(task, **variables):
 
 
 class PairingTests(unittest.TestCase):
+    def test_agave_host_pin_precedes_group_in_build_and_preview(self):
+        for name in ('build_agave_staged.yml', 'switch_agave_staged.yml'):
+            resolve = task_named(name, 'Resolve agave version')['set_fact']['agave_version_resolved']
+            group = dict(mainnet_rpcs={'version_agave': '4.5.0'})
+            self.assertEqual(template(resolve, **group), 'v4.5.0')
+            self.assertEqual(template(resolve, **group, version_agave='4.4.1'), 'v4.4.1')
+            self.assertEqual(template(resolve, **group, version_agave='4.4.1', agave_version='4.4.2'), 'v4.4.2')
+
+    def test_default_source_follows_resolved_richat_label(self):
+        name = 'build_richat_staged.yml'
+        resolve = task_named(name, 'Resolve richat release label')['set_fact']['richat_version_resolved']
+        source = yaml.safe_load((PLAYBOOKS / name).read_text())[0]['vars']['richat_local_src']
+        current = 'richat-v11.0.0-agave4.5.0-clean-aaaaaaaaaaaa'
+        legacy = 'richat-v11.0.0-agave4.4.1'
+        for group, override, expected in [(current, {}, 'richat-agave-4.5.0'),
+                                         (current, {'richat_version': legacy}, 'richat-shyft-4.3'),
+                                         (legacy, {'richat_version': current}, 'richat-agave-4.5.0')]:
+            label = template(resolve, mainnet_rpcs={'richat_version': group}, **override)
+            self.assertEqual(Path(template(source, richat_version_resolved=label)),
+                             Path.home() / 'dev/claude-project' / expected)
+
     def test_450_reviewed_version_label_and_standalone_guards(self):
         label = "richat-v11.0.0-agave4.5.0-clean-aaaaaaaaaaaa"
         for name in ("switch_agave_staged.yml", "build_agave_staged.yml"):

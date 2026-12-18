@@ -1,7 +1,7 @@
-# Agave 4.5.0 candidate without the incident recorder
+# Agave 4.5.0 maintenance without the incident recorder
 
 The independent checkout and local branch are named `richat-agave-4.5.0`.
-The parent is `bb50daa7dd82e99e6fa08cce7269be20795aae95`. The candidate
+The parent is `bb50daa7dd82e99e6fa08cce7269be20795aae95`. This branch
 also takes the eviction fence, idle connection cleanup and recorder removal
 from the local 4.4.1 no-evidence work. The main checkout keeps its unrelated
 investigation work.
@@ -14,8 +14,17 @@ Both lockfiles use Geyser 6.0.0, solana-message and solana-transaction 6.0.0,
 solana-transaction-status 4.5.0 and Yellowstone proto 14.0.1. The controller
 checks the Geyser package and all direct dependency checksums against the
 [validator lock](https://github.com/anza-xyz/agave/blob/v4.5.0/Cargo.lock)
-when given that file. Linux loading and feature combinations still need
-a staged validator and plugin.
+when given that file. The Linux release at
+`41d0b3ebf90c1df22ca1dd4bf962d31745c7542b` passed plugin loading and
+daemon streaming checks. Two complete blocks matched RPC by transaction
+index, signature and V1 classification. Neither sample contained a positive
+vote-filter case or a reward with type 7. Repeat those checks when present.
+
+The launcher for this transition removes the obsolete initial account
+cleaning flag and changes a 100 million data-shred limit into a 200 million
+total-shred limit. The conversion uses the measured ratio at rollout.
+Estimate retained history separately for each ledger. The private controller verifies the full argument list and
+keeps the saved launcher for rollback.
 
 - [Agave account notifications](https://github.com/anza-xyz/agave/blob/v4.5.0/geyser-plugin-manager/src/accounts_update_notifier.rs)
   use V3. This path passes its original reference. The V4 projection

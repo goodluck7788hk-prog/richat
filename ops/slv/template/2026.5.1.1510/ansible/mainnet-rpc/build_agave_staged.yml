@@ -17,8 +17,7 @@
 #   ansible-playbook -i <inv> mainnet-rpc/build_agave_staged.yml \
 #     --limit <host> -e agave_version=3.1.14
 #
-# If `-e agave_version=` is omitted, mainnet_rpcs.version_agave from
-# ~/.slv/versions.yml is used.
+# Resolve explicit agave_version before host version_agave and then the RPC group pin.
 - name: Build Agave into staging directory (no live changes)
   hosts: all
   become: true
@@ -42,14 +41,14 @@
   tasks:
     - name: Resolve agave version (override with -e agave_version=)
       set_fact:
-        agave_version_resolved: "v{{ agave_version | default(mainnet_rpcs.version_agave | default('', true), true) }}"
+        agave_version_resolved: "v{{ agave_version | default(version_agave | default(mainnet_rpcs.version_agave | default('', true), true), true) }}"
 
     - name: Ensure agave version is resolved
       assert:
         that:
           - agave_version_resolved is match('^v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?\Z')
           - not agave_version_resolved is match('^v4[.][345][.]') or agave_version_resolved[1:] in staged_agave_toolchains
-        fail_msg: "agave_version must be provided (via -e agave_version= or mainnet_rpcs.version_agave in ~/.slv/versions.yml)"
+        fail_msg: "agave_version must be provided (via -e agave_version=, host version_agave or mainnet_rpcs.version_agave)"
 
     - name: Compute staging paths for this version
       set_fact:
@@ -66,7 +65,7 @@
     - name: Bind Agave checkout, installer and manifest to the requested version
       assert:
         that:
-          - agave_version_resolved == 'v' ~ (agave_version | default(mainnet_rpcs.version_agave | default('', true), true))
+          - agave_version_resolved == 'v' ~ (agave_version | default(version_agave | default(mainnet_rpcs.version_agave | default('', true), true), true))
           - staging_root == '/home/solv/agave-staging'
           - version_root == staging_root ~ '/' ~ agave_version_resolved
           - src_dir == version_root ~ '/src'

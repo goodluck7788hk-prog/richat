@@ -23,7 +23,7 @@ Build richat on <host> into:
   /home/solv/richat-geyser/releases/<label>/{librichat_plugin_agave.so, richat, BUILD_INFO}
 
 What this script DOES:
-  - rsync the local richat tree (default ~/dev/claude-project/richat-shyft-4.3, incl. .git)
+  - rsync the local richat tree selected by the resolved label, including .git
     to /home/solv/richat-staging/<label>/src on <host>
   - cargo build --locked --release -p richat-plugin-agave AND -p richat (daemon),
     with RUSTFLAGS="-C target-cpu=native", toolchain from rust-toolchain.toml
@@ -42,6 +42,8 @@ Refuses to build when:
   - <label> is the release that is live right now (pick a new label)
 
 Agave 4.5.0 selects ~/dev/claude-project/richat-agave-4.5.0, clean pair only.
+This includes a 4.5.0 label resolved from inventory or versions.yml.
+Older labels default to ~/dev/claude-project/richat-shyft-4.3.
 Agave 4.4.1 requires interface 5.0.0 / Rust 1.98.1. Select its reviewed source
 with --src and an explicit unused agave4.4.1 release label;
 the default production version pins are intentionally not updated automatically.

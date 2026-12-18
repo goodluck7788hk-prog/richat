@@ -130,7 +130,7 @@ This repair therefore does not prevent every `lagged` or repair the unknown
 initiating throughput collapse. The Linux reproduction and any ensuing
 TCP/HTTP/2/scheduler repair remain separate work. After local review, the operator
 authorized a local commit of the nine lifecycle repair/test/documentation files
-and a release staging build on sol-node-fr from a clean copy of that commit.
+and a release staging build on the target host from a clean copy of that commit.
 Unrelated pending evidence work is excluded. No push, deployment, cutover,
 restart or production pin change is authorized by that staging step. Build
 completion and artifact checks are recorded separately by the operator.

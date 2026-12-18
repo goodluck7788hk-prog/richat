@@ -40,7 +40,9 @@ and descend from bb50daa. The controller verifies the commit, checks both
 locks, and rejects a dirty checkout even when an override was requested.
 The label format is `richat-v11.0.0-agave4.5.0-clean-<12 hex commit prefix>`.
 Install the matching `scripts/agave450.py` in the controller scripts directory.
-Direct Ansible calls must specify the source explicitly. See
+Direct Ansible calls select the same checkout from the resolved label.
+For Agave, explicit `agave_version` overrides the host `version_agave`, which
+in turn overrides the group default. See
 [Agave 4.5 compatibility](../../docs/AGAVE-450.md).
 
 For 4.5.0 the build playbooks store one private SHA-256 digest per manifest
@@ -50,7 +52,7 @@ Include the original files in the private transaction directory. Stop on a
 missing or mismatched receipt.
 
 Run both preview playbooks. The controller's private cutover script handles
-the new daemon, validator, plugin and CLI links in a single recoverable plan.
+the daemon, validator, launch script, plugin and CLI links in one recoverable plan.
 Use its matching rollback operation to restore the original set. Generic
 standalone activation is disabled for this transition.
 

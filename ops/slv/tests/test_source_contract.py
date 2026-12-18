@@ -36,8 +36,10 @@ def inspect(path, overrides=None):
     return subprocess.run(['/bin/bash', '-c', script], env=dict(os.environ, **(overrides or {})), text=True, capture_output=True)
 
 
-default = jinja2.Environment(undefined=jinja2.StrictUndefined).from_string(play['vars']['richat_local_src']).render(lookup=lambda kind, variable: os.environ[variable])
-check(default == str(Path.home() / 'dev/claude-project/richat-shyft-4.3'), 'playbook default selects official Shyft source')
+default = jinja2.Environment(undefined=jinja2.StrictUndefined).from_string(play['vars']['richat_local_src'])
+for version, folder in [('4.5.0', 'richat-agave-4.5.0'), ('4.4.1', 'richat-shyft-4.3')]:
+    checkout = default.render(lookup=lambda kind, variable: os.environ[variable], staged_richat_expected_agave=version)
+    check(checkout == str(Path.home() / 'dev/claude-project' / folder), 'source for resolved ' + version)
 expected_commit = subprocess.check_output(['git', '-C', str(SOURCE), 'rev-parse', 'HEAD'], text=True).strip()
 normal = inspect(SOURCE)
 check(normal.returncode == 0 and 'commit=' + expected_commit in normal.stdout, 'independent source has usable Git provenance')
@@ -83,7 +85,7 @@ with tempfile.TemporaryDirectory(prefix='richat-source-contract-') as temporary:
     transport_marker = directory / 'transport-used'
     environment = dict(os.environ, HOME=str(home), PATH=str(STUBS) + os.pathsep + os.environ['PATH'], RICHAT_ARGUMENTS=str(arguments_file), RICHAT_TRANSPORT=str(transport_marker))
     help_result = subprocess.run(['/bin/bash', str(WRAPPER), '--help'], env=environment, text=True, capture_output=True)
-    check(help_result.returncode == 0 and 'default ~/dev/claude-project/richat-shyft-4.3' in help_result.stdout, 'wrapper help documents official default')
+    check(help_result.returncode == 0 and 'Agave 4.5.0 selects ~/dev/claude-project/richat-agave-4.5.0' in help_result.stdout, 'wrapper help documents official default')
     for extra, expected_dirty in [([], 'no'), (['--src', str(directory / 'source with spaces')], 'no'), (['--allow-dirty'], 'yes')]:
         result = subprocess.run(['/bin/bash', str(WRAPPER), 'example-rpc', 'richat-v11.0.0-agave4.3.2', *extra], env=environment, text=True, capture_output=True)
         check(result.returncode == 0, 'wrapper local-only contract ' + repr(extra))
@@ -98,7 +100,7 @@ with tempfile.TemporaryDirectory(prefix='richat-source-contract-') as temporary:
     tag = 'richat-v11.0.0-agave4.5.0-clean-aaaaaaaaaaaa'
     cmd = ['/bin/bash', str(WRAPPER), 'example-rpc', tag]
     result = subprocess.run(cmd, env=environment, text=True, capture_output=True)
-    check(result.returncode == 0 and str(home / 'dev/claude-project/richat-agave-4.5.0') in arguments_file.read_text(), '4.5 uses the clean candidate source')
+    check(result.returncode == 0 and str(home / 'dev/claude-project/richat-agave-4.5.0') in arguments_file.read_text(), '4.5 uses the maintained source')
     result = subprocess.run(cmd+['--allow-dirty'], env=environment, text=True, capture_output=True)
     check(result.returncode != 0,'4.5 cannot bypass the dirty guard')
     check(not transport_marker.exists(), 'no real or stub SSH transport invoked')
