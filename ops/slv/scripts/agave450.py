@@ -5,7 +5,8 @@ from pathlib import Path
 import re
 import subprocess
 
-BASE = "bb50daa7dd82e99e6fa08cce7269be20795aae95"
+# Git ancestry only. Sealed artifacts retain their original build IDs.
+BASE = "ffba82ca60ff7c3580a8485b9683f12bedb22756"
 BRANCH = "agave-4.5.0"
 TAG = "v4.5.0"
 AGAVE = "889c59a6add6f8f9ee10aa604d8efd93cd788353"

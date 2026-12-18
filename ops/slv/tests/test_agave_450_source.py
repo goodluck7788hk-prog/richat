@@ -53,6 +53,8 @@ class Agave450SourceTests(unittest.TestCase):
         head = 'a'*40
         branch = 'agave-4.5.0'
         def git(args, **kw):
+            if args[4] == 'merge-base':
+                self.assertEqual(args[5:], ['--is-ancestor', policy.BASE, head])
             return {'rev-parse': head, 'merge-base':'', 'branch':branch, 'status':''}[args[4]]
         with patch.object(policy.subprocess, 'check_output', side_effect=git):
             self.assertEqual(policy.source_preflight(SOURCE,release=policy.label(head),expected_commit=head),head)
@@ -63,6 +65,10 @@ class Agave450SourceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'wrong source branch'):
                 policy.source_preflight(SOURCE, release=policy.label(head), expected_commit=head)
             branch = 'agave-4.5.0'
+            with patch.object(policy.subprocess, 'check_output',
+                              side_effect=[head, policy.subprocess.CalledProcessError(1, 'git merge-base')]):
+                with self.assertRaises(policy.subprocess.CalledProcessError):
+                    policy.source_preflight(SOURCE, release=policy.label(head), expected_commit=head)
             head = policy.BASE
             with self.assertRaises(ValueError):
                 policy.source_preflight(SOURCE,release=policy.label(head),expected_commit=head)

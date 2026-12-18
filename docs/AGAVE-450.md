@@ -1,10 +1,16 @@
 # Agave 4.5.0 maintenance without the incident recorder
 
 Use the `agave-4.5.0` branch in the independent `richat-agave-4.5.0` checkout.
-The parent is `bb50daa7dd82e99e6fa08cce7269be20795aae95`. This branch
+The source baseline is `ffba82ca60ff7c3580a8485b9683f12bedb22756`. This branch
 also takes the eviction fence, idle connection cleanup and recorder removal
 from the local 4.4.1 no-evidence work. The main checkout keeps its unrelated
 investigation work.
+
+The [release source](https://github.com/goodluck7788hk-prog/richat/commit/d68be5a85847aca491b8d0372a526f9a1afe4d11)
+has identical build inputs to the release recorded below. The branch history
+omits local instructions and planning files. The original build identity and
+rollback receipts remain unchanged. For future builds, run the current
+controller policy on a full checkout and derive a fresh label from its HEAD.
 
 ## Compatibility
 

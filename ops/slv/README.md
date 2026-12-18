@@ -36,10 +36,12 @@ restart services. A clean committed source is still not authorization to build.
 
 Use a self-contained checkout. For the 4.5.0 label the wrapper selects
 `~/dev/claude-project/richat-agave-4.5.0`. Use the `agave-4.5.0` branch
-descended from bb50daa. The controller verifies the commit, checks both
+descended from `ffba82ca60ff`. The controller verifies the commit, checks both
 locks, and rejects a dirty checkout even when an override was requested.
 The label format is `richat-v11.0.0-agave4.5.0-clean-<12 hex commit prefix>`.
-Install the matching `scripts/agave450.py` in the controller scripts directory.
+Install the matching `scripts/agave450.py` for new builds and update any
+controller digest pin after review. Keep the original build IDs, labels
+and policy files in previously sealed rollback bundles.
 Direct Ansible calls select the same checkout from the resolved label.
 For Agave, explicit `agave_version` overrides the host `version_agave`, which
 in turn overrides the group default. See

@@ -26,12 +26,13 @@ Please use issues only for reporting bugs or discussing feature-related topics. 
 ### Maintained Agave 4.5.0 source
 
 The maintenance branch is `agave-4.5.0`. The standalone checkout directory
-is `richat-agave-4.5.0`. The validated release was built from
-[`41d0b3ebf90c`](https://github.com/goodluck7788hk-prog/richat/commit/41d0b3ebf90c1df22ca1dd4bf962d31745c7542b).
+is `richat-agave-4.5.0`. The [release source](https://github.com/goodluck7788hk-prog/richat/commit/d68be5a85847aca491b8d0372a526f9a1afe4d11)
+corresponds to the original build ID `41d0b3ebf90c`. Keep that ID on existing
+artifacts and receipts. Use the current Git commit for each new build.
 It targets Agave 4.5.0, Geyser interface 6.0.0, Rust 1.99.1 and Yellowstone
 proto 14.0.1. See [compatibility and verification](docs/AGAVE-450.md).
 
-This branch descends from the 4.4.1 maintenance commit `bb50daa`.
+The 4.4.1 source baseline in this history is `ffba82ca60ff`.
 It retains V1 support, bank-aware replay, checkpoint retries, connection
 cleanup, subscriber isolation and backlog metrics. The plugin and daemon
 no longer include the incident recorder. The [original Shyft repair audit](docs/SHYFT-43-REPAIR-AUDIT.md)
