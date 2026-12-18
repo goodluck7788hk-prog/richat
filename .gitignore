@@ -14,3 +14,17 @@ __pycache__/
 # IDE
 .idea
 .vscode
+
+# Local assistant instructions, settings and working notes
+[Aa][Gg][Ee][Nn][Tt][Ss].[Mm][Dd]
+[Aa][Gg][Ee][Nn][Tt][Ss].override.[Mm][Dd]
+[Cc][Ll][Aa][Uu][Dd][Ee].[Mm][Dd]
+[Cc][Ll][Aa][Uu][Dd][Ee].local.[Mm][Dd]
+[Gg][Ee][Mm][Ii][Nn][Ii].[Mm][Dd]
+.claude/
+.codex/
+.agents/
+.cursor/
+.cursorrules
+/.github/copilot-instructions.md
+/docs/superpowers/

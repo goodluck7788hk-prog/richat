@@ -35,8 +35,8 @@ both plugin and daemon on a selected host, but does not switch live links or
 restart services. A clean committed source is still not authorization to build.
 
 Use a self-contained checkout. For the 4.5.0 label the wrapper selects
-`~/dev/claude-project/richat-agave-4.5.0`. Its branch must have the same name
-and descend from bb50daa. The controller verifies the commit, checks both
+`~/dev/claude-project/richat-agave-4.5.0`. Use the `agave-4.5.0` branch
+descended from bb50daa. The controller verifies the commit, checks both
 locks, and rejects a dirty checkout even when an override was requested.
 The label format is `richat-v11.0.0-agave4.5.0-clean-<12 hex commit prefix>`.
 Install the matching `scripts/agave450.py` in the controller scripts directory.
@@ -83,9 +83,9 @@ the real build/deploy entry points.
 
 ## Source-only publication
 
-Keep `richat-agave-4.5.0` local; publication needs its own authorization.
+Publish the `agave-4.5.0` branch only when authorized.
 The inherited workflows select `master`, `agave-v*` or release tags for push
-builds; `richat-agave-4.5.0` does not match them. Local commit authorization does not
+builds. The `agave-4.5.0` branch does not match them. Local commit authorization does not
 authorize pushing. Do not push tags implicitly through
 `push.followTags`. Source publication does not authorize any release build,
 deployment, production service operation or activation.

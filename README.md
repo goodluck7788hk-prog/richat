@@ -25,8 +25,8 @@ Please use issues only for reporting bugs or discussing feature-related topics. 
 
 ### Maintained Agave 4.5.0 source
 
-The maintenance branch and standalone checkout are both named
-`richat-agave-4.5.0`. The validated release was built from
+The maintenance branch is `agave-4.5.0`. The standalone checkout directory
+is `richat-agave-4.5.0`. The validated release was built from
 [`41d0b3ebf90c`](https://github.com/goodluck7788hk-prog/richat/commit/41d0b3ebf90c1df22ca1dd4bf962d31745c7542b).
 It targets Agave 4.5.0, Geyser interface 6.0.0, Rust 1.99.1 and Yellowstone
 proto 14.0.1. See [compatibility and verification](docs/AGAVE-450.md).

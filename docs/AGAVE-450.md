@@ -1,6 +1,6 @@
 # Agave 4.5.0 maintenance without the incident recorder
 
-The independent checkout and local branch are named `richat-agave-4.5.0`.
+Use the `agave-4.5.0` branch in the independent `richat-agave-4.5.0` checkout.
 The parent is `bb50daa7dd82e99e6fa08cce7269be20795aae95`. This branch
 also takes the eviction fence, idle connection cleanup and recorder removal
 from the local 4.4.1 no-evidence work. The main checkout keeps its unrelated

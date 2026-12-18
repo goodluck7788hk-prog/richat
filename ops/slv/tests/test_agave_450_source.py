@@ -51,13 +51,18 @@ class Agave450SourceTests(unittest.TestCase):
         spec.loader.exec_module(policy)
         self.assertTrue(policy.source_preflight(SOURCE, debug=True))
         head = 'a'*40
+        branch = 'agave-4.5.0'
         def git(args, **kw):
-            return {'rev-parse': head, 'merge-base':'', 'branch':policy.BRANCH, 'status':''}[args[4]]
+            return {'rev-parse': head, 'merge-base':'', 'branch':branch, 'status':''}[args[4]]
         with patch.object(policy.subprocess, 'check_output', side_effect=git):
             self.assertEqual(policy.source_preflight(SOURCE,release=policy.label(head),expected_commit=head),head)
             for label, commit in [(policy.label('b'*40),head), (policy.label(head),'b'*40)]:
                 with self.assertRaises(ValueError):
                     policy.source_preflight(SOURCE,release=label,expected_commit=commit)
+            branch = 'richat-agave-4.5.0'
+            with self.assertRaisesRegex(ValueError, 'wrong source branch'):
+                policy.source_preflight(SOURCE, release=policy.label(head), expected_commit=head)
+            branch = 'agave-4.5.0'
             head = policy.BASE
             with self.assertRaises(ValueError):
                 policy.source_preflight(SOURCE,release=policy.label(head),expected_commit=head)

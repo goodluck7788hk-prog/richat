@@ -6,7 +6,7 @@ import re
 import subprocess
 
 BASE = "bb50daa7dd82e99e6fa08cce7269be20795aae95"
-BRANCH = "richat-agave-4.5.0"
+BRANCH = "agave-4.5.0"
 TAG = "v4.5.0"
 AGAVE = "889c59a6add6f8f9ee10aa604d8efd93cd788353"
 AGAVE_LOCK = "79584b6b820e0db497b724504965262f0cf58d11546c8758da64c573a7265999"
